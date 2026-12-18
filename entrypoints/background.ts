@@ -6,7 +6,9 @@ import { composeStatusIcon } from '../lib/badge-icon';
 import { computeProbe, isSettleUpdate, type BadgeDeps } from '../lib/badge-controller';
 
 const SAVE_DOT = '#c0392b'; // red corner dot = a login is pending save on this tab
-import { initSiteAccess, isEnabled, originPattern } from '../lib/site-access';
+import { initSiteAccess, isEnabled, originPattern, syncPasskeyScripts } from '../lib/site-access';
+import { forgetTab, newPasskeyState, routePasskeyMessage, type PasskeyDeps } from '../lib/passkey-bridge';
+import { isPasskeysChange, loadPasskeysEnabled, PASSKEYS_KEY } from '../lib/passkey-prefs';
 import { routeSaveMessage, sweepExpiredPending, type SaveBridgeDeps, type Pending } from '../lib/save-bridge';
 import { newGateState } from '../lib/save-prompt-gate';
 import { isSaveIgnored, addSaveIgnore } from '../lib/save-ignore';
@@ -192,6 +194,19 @@ export default defineBackground(() => {
     matchChecks: new Map<string, number[]>(),
   };
 
+  // Passkeys (see lib/passkey-bridge.ts). Every check reads the browser's
+  // current state; a failed read refuses the request.
+  const passkeyDeps: PasskeyDeps = {
+    ownId: chrome.runtime.id,
+    request: (origin, action, payload) => pm.request(origin, action, payload),
+    passkeysEnabled: loadPasskeysEnabled,
+    isEnabled,
+    hasHostPermission: (origin) => chrome.permissions.contains({ origins: [originPattern(origin)] }),
+    unlock: (url) => requestUnlock(url, false, unlockDeps),
+    now: () => Date.now(),
+    state: newPasskeyState(),
+  };
+
   const pickerDeps: PickerBridgeDeps = {
     ownId: chrome.runtime.id,
     request: (origin, action, payload) => pm.request(origin, action, payload),
@@ -232,6 +247,7 @@ export default defineBackground(() => {
   // permission for). The TTL sweep + token supersession bound it otherwise.
   chrome.tabs.onRemoved.addListener((tabId) => {
     pending.delete(tabId);
+    forgetTab(passkeyDeps.state, tabId);
     promptedAt.delete(tabId);
     captureSeq.delete(tabId);
     // Tab is gone; its per-tab icon dies with it — nothing to reset.
@@ -291,6 +307,13 @@ export default defineBackground(() => {
       }, () => sendResponse({ ok: false }));
       return true;
     }
+    if (type === 'passkey-request') {
+      routePasskeyMessage(msg, sender, passkeyDeps).then(
+        (res) => sendResponse(res ?? { ok: false, error: { code: 'bad_request', message: 'bad message' } }),
+        () => sendResponse({ ok: false, error: { code: 'internal', message: 'passkey request failed' } }),
+      );
+      return true; // async sendResponse
+    }
     if (type === 'request-unlock') {
       routeUnlockMessage(msg, sender, unlockDeps).then(
         (res) => sendResponse(res ?? { ok: false, error: { code: 'bad_request', message: 'bad message' } }),
@@ -337,6 +360,11 @@ export default defineBackground(() => {
     if ((area === 'local' && LOCAL_CONSENT_KEY in changes) || (area === 'managed' && MANAGED_CONSENT_KEY in changes)) {
       consent = loadConsent();
       refreshActiveTab();
+    }
+    // The passkeys switch: register or remove the passkey scripts everywhere.
+    if (isPasskeysChange(changes, area)) {
+      const on = (changes[PASSKEYS_KEY] as { newValue?: unknown } | undefined)?.newValue === true;
+      void syncPasskeyScripts(on);
     }
   });
 

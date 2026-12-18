@@ -72,6 +72,22 @@ export const STRINGS = {
   requestDenied: 'Denied in Kokos. Click the key icon to ask again.',
   // page overlay — shown when the browser would not open the save popup itself
   saveHint: 'Kokos can save this login — click the Kokos icon in the toolbar.',
+  // page overlay — passkeys (passkey-chooser.ts)
+  pkCreateTitle: 'Save a passkey for {0}?',
+  pkGetTitle: 'Sign in to {0} with a passkey?',
+  pkSaveInKokos: 'Save in Kokos',
+  pkUseKokos: 'Use Kokos',
+  pkUnlockKokos: 'Unlock Kokos',
+  pkOtherDevice: 'Another device',
+  pkLocked: 'Kokos is locked. Unlock it to use your passkey, or use another device.',
+  pkBeta: 'Kokos passkeys are in beta. You confirm every use in the Kokos app.',
+  pkClose: 'Close',
+  // popup + options — passkeys switch
+  passkeysTurnOn: 'Use Kokos for passkeys (beta)',
+  passkeysTurnOff: 'Stop using Kokos for passkeys',
+  optPasskeysHeading: 'Passkeys (beta)',
+  optPasskeysToggle: 'Use Kokos for passkeys on the sites where Kokos is enabled',
+  optPasskeysNote: 'Sites then offer to save passkeys in Kokos and to sign in with them; you confirm every use in the Kokos app. While this is off, sites use the browser’s own passkeys. Reload open pages after changing it.',
   // popup + options — data sharing consent (Firefox, installed by policy)
   consentTitle: 'Agree to data sharing',
   consentIntro: 'Your organization installed Kokos. Before it can fill or save logins, it needs your agreement to pass this data to the Kokos app:',

@@ -1,4 +1,4 @@
-import { enableSite, disableSite, isEnabled } from '../../lib/site-access';
+import { enableSite, disableSite, isEnabled, syncPasskeyScripts } from '../../lib/site-access';
 import type { NmhResponse, GetStatusResult, LoginItem } from '../../lib/nmh-client';
 import type { PendingView } from '../../lib/save-bridge';
 import { filterEntries, isNearExpiry, type PickerListResult, type PickerSecretResult, type FillEntryResult, type TotpFillResult, type CopyTotpResult } from '../../lib/entry-picker';
@@ -7,6 +7,7 @@ import { resolveFillFrame } from '../../lib/frame-target';
 import { monogram } from '../../lib/monogram';
 import type { ConsentState } from '../../lib/data-consent';
 import { loadIconPrefs, hideIconOn, showIconOn } from '../../lib/icon-prefs';
+import { loadPasskeysEnabled, setPasskeysEnabled } from '../../lib/passkey-prefs';
 import { isPendingChange } from '../../lib/save-prompt';
 
 const PRIVACY_URL = 'https://kokos.kuksov.dev/en/privacy';
@@ -345,6 +346,7 @@ async function render() {
   if (!tab?.url || !/^https?:/.test(tab.url)) {
     siteEl.textContent = t('noFillableSite'); toggle.style.display = 'none'; listEl.textContent = '';
     (document.getElementById('icon-toggle') as HTMLButtonElement).hidden = true;
+    (document.getElementById('passkeys-toggle') as HTMLButtonElement).hidden = true;
     return;
   }
   const url = tab.url;
@@ -375,7 +377,34 @@ async function render() {
   };
 
   await renderIconToggle(url, enabled);
+  await renderPasskeysToggle(tab, enabled);
   await renderSave(tab);
+}
+
+// The passkeys switch (global, beta). Shown on an enabled site, where it takes
+// effect; the page is reloaded so the passkey scripts load or go away.
+async function renderPasskeysToggle(tab: chrome.tabs.Tab, enabled: boolean): Promise<void> {
+  const btn = document.getElementById('passkeys-toggle') as HTMLButtonElement;
+  let on: boolean;
+  try { on = await loadPasskeysEnabled(); } catch { btn.hidden = true; return; }
+  if (!enabled) { btn.hidden = true; return; }
+  btn.hidden = false;
+  btn.disabled = false;
+  btn.textContent = on ? t('passkeysTurnOff') : t('passkeysTurnOn');
+  btn.onclick = async () => {
+    btn.disabled = true;
+    try {
+      await setPasskeysEnabled(!on);
+      // The background does the same on the storage change; doing it here too
+      // means the reload below already sees the scripts come or go.
+      await syncPasskeyScripts(!on);
+    } catch {
+      btn.disabled = false;
+      return;
+    }
+    if (tab.id != null) chrome.tabs.reload(tab.id);
+    await renderPasskeysToggle(tab, enabled);
+  };
 }
 
 // Locked app on an enabled site: one button that raises the Kokos unlock

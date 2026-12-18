@@ -11,6 +11,13 @@ extension keeps no long-term secrets, and every read of a password for a site
 needs that site's permission, granted in a confirmation dialog of the app.
 Neither the extension nor the host makes any network request.
 
+Passkeys (beta, off by default): turned on in the extension's settings, Kokos
+can save and use websites' passkeys on the sites you enabled. The extension
+hooks `navigator.credentials` in the page's top frame and asks you there
+whether to use Kokos or another device; the app then asks for approval and
+signs. The page origin is always the browser's, never the page's claim. See
+[the user guide](https://github.com/askuksov/kokos-app/blob/main/docs/passkeys.md).
+
 ## Setup
 
 1. Install the Kokos desktop app.
