@@ -19,6 +19,7 @@ describe('replyFor', () => {
   it('ends the request on a refusal and falls back otherwise', () => {
     expect(replyFor('invalid_state')).toEqual({ outcome: 'error', error: 'InvalidStateError' });
     expect(replyFor('denied')).toEqual({ outcome: 'error', error: 'NotAllowedError' });
+    expect(replyFor('cancelled')).toEqual({ outcome: 'error', error: 'NotAllowedError' });
     expect(replyFor('timeout')).toEqual({ outcome: 'error', error: 'NotAllowedError' });
     for (const code of ['no_credential', 'not_supported', 'unknown_action', 'app_not_running', 'locked', 'consent_required', undefined]) {
       expect(replyFor(code).outcome).toBe('fallback');

@@ -7,8 +7,8 @@ import { computeProbe, isSettleUpdate, type BadgeDeps } from '../lib/badge-contr
 
 const SAVE_DOT = '#c0392b'; // red corner dot = a login is pending save on this tab
 import { initSiteAccess, isEnabled, originPattern, syncPasskeyScripts } from '../lib/site-access';
-import { forgetTab, newPasskeyState, routePasskeyMessage, type PasskeyDeps } from '../lib/passkey-bridge';
-import { isPasskeysChange, loadPasskeysEnabled, PASSKEYS_KEY } from '../lib/passkey-prefs';
+import { forgetTab, newPasskeyState, routePasskeyCancel, routePasskeyMessage, type PasskeyDeps } from '../lib/passkey-bridge';
+import { isPasskeysChange, loadPasskeysEnabled } from '../lib/passkey-prefs';
 import { routeSaveMessage, sweepExpiredPending, type SaveBridgeDeps, type Pending } from '../lib/save-bridge';
 import { newGateState } from '../lib/save-prompt-gate';
 import { isSaveIgnored, addSaveIgnore } from '../lib/save-ignore';
@@ -199,6 +199,8 @@ export default defineBackground(() => {
   const passkeyDeps: PasskeyDeps = {
     ownId: chrome.runtime.id,
     request: (origin, action, payload) => pm.request(origin, action, payload),
+    cancel: (origin, cancelId) => { void pm.request(`${origin}#passkey-cancel`, 'passkey_cancel', { cancel_id: cancelId }); },
+    newId: () => crypto.randomUUID(),
     passkeysEnabled: loadPasskeysEnabled,
     isEnabled,
     hasHostPermission: (origin) => chrome.permissions.contains({ origins: [originPattern(origin)] }),
@@ -247,7 +249,7 @@ export default defineBackground(() => {
   // permission for). The TTL sweep + token supersession bound it otherwise.
   chrome.tabs.onRemoved.addListener((tabId) => {
     pending.delete(tabId);
-    forgetTab(passkeyDeps.state, tabId);
+    forgetTab(passkeyDeps, tabId);
     promptedAt.delete(tabId);
     captureSeq.delete(tabId);
     // Tab is gone; its per-tab icon dies with it — nothing to reset.
@@ -314,6 +316,10 @@ export default defineBackground(() => {
       );
       return true; // async sendResponse
     }
+    if (type === 'passkey-cancel') {
+      routePasskeyCancel(msg, sender, passkeyDeps);
+      return false;
+    }
     if (type === 'request-unlock') {
       routeUnlockMessage(msg, sender, unlockDeps).then(
         (res) => sendResponse(res ?? { ok: false, error: { code: 'bad_request', message: 'bad message' } }),
@@ -363,8 +369,7 @@ export default defineBackground(() => {
     }
     // The passkeys switch: register or remove the passkey scripts everywhere.
     if (isPasskeysChange(changes, area)) {
-      const on = (changes[PASSKEYS_KEY] as { newValue?: unknown } | undefined)?.newValue === true;
-      void syncPasskeyScripts(on);
+      void syncPasskeyScripts();
     }
   });
 

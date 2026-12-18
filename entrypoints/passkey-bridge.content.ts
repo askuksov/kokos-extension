@@ -28,7 +28,7 @@ export default defineContentScript({
 
     // One request at a time per page; a second one while the first is open
     // is turned down, as a browser does.
-    let active: { id: string; chooser: Chooser | null; cancelled: boolean } | null = null;
+    let active: Request | null = null;
     let quietUntil = 0;
     const quiet = () => { quietUntil = Date.now() + QUIET_MS; };
 
@@ -40,23 +40,35 @@ export default defineContentScript({
       const raw = (e as CustomEvent).detail;
       let id: unknown;
       try { id = typeof raw === 'string' ? JSON.parse(raw)?.id : undefined; } catch { return; }
-      if (active && active.id === id) {
-        active.cancelled = true;
-        active.chooser?.close();
-        // The page may start a new request right away (abort, then get); the
-        // background still holds one app request per tab.
-        active = null;
-      }
+      if (active && active.id === id) abandon(active);
     });
+
+    // The page is going away: nobody is left to take the answer. A page that
+    // comes back from the back/forward cache finds its request ended.
+    window.addEventListener('pagehide', () => {
+      if (!active) return;
+      const { id } = active;
+      abandon(active);
+      reply({ id, outcome: 'error', error: 'NotAllowedError' });
+    });
+
+    function abandon(state: Request): void {
+      state.cancelled = true;
+      // The page may start a new request right away (abort, then get).
+      active = null;
+      state.chooser?.close();
+      if (state.sent) sendCancel(state.id);
+    }
 
     document.addEventListener(PK_REQ_EVENT, (e) => {
       const ask = parseAsk((e as CustomEvent).detail);
       if (!ask) return;
+      stage(ask.id, 'ack');
       if (active || Date.now() < quietUntil) {
         reply({ id: ask.id, outcome: 'error', error: 'NotAllowedError' });
         return;
       }
-      const state = { id: ask.id, chooser: null as Chooser | null, cancelled: false };
+      const state: Request = { id: ask.id, chooser: null, sent: false, cancelled: false };
       active = state;
       void handle(ask, state, quiet).then(
         (r) => { if (!state.cancelled) reply(r); },
@@ -69,11 +81,30 @@ export default defineContentScript({
   },
 });
 
-function send(action: string, payload: Record<string, unknown>, unlock = false): Promise<NmhResponse> {
+interface Request {
+  id: string;
+  chooser: Chooser | null;
+  /** The create/get went to the background. */
+  sent: boolean;
+  /** The page no longer waits for it. */
+  cancelled: boolean;
+}
+
+function stage(id: string, name: 'ack' | 'app'): void {
+  document.dispatchEvent(new CustomEvent(PK_STAGE_EVENT, { detail: JSON.stringify({ id, stage: name }) }));
+}
+
+function sendCancel(reqId: string): void {
+  try {
+    chrome.runtime.sendMessage({ type: 'passkey-cancel', reqId }, () => void chrome.runtime.lastError);
+  } catch { /* extension reloaded: its connections closed with it */ }
+}
+
+function send(reqId: string, action: string, payload: Record<string, unknown>, unlock = false): Promise<NmhResponse> {
   return new Promise((resolve) => {
     const fail = (): void => resolve({ id: 'passkey', ok: false, error: { code: 'app_not_running', message: 'background unavailable' } });
     try {
-      chrome.runtime.sendMessage({ type: 'passkey-request', action, payload, unlock }, (resp?: NmhResponse) => {
+      chrome.runtime.sendMessage({ type: 'passkey-request', reqId, action, payload, unlock }, (resp?: NmhResponse) => {
         if (chrome.runtime.lastError || !resp) fail();
         else resolve(resp);
       });
@@ -83,8 +114,8 @@ function send(action: string, payload: Record<string, unknown>, unlock = false):
   });
 }
 
-async function handle(ask: PkAsk, state: { chooser: Chooser | null; cancelled: boolean }, quiet: () => void): Promise<PkReply> {
-  const probe = await send('passkey_probe', probePayload(ask));
+async function handle(ask: PkAsk, state: Request, quiet: () => void): Promise<PkReply> {
+  const probe = await send(ask.id, 'passkey_probe', probePayload(ask));
   if (state.cancelled) return { id: ask.id, outcome: 'fallback' };
   const locked = !probe.ok && probe.error?.code === 'locked';
   // Before anything was shown, every other probe failure falls back: the user
@@ -94,6 +125,8 @@ async function handle(ask: PkAsk, state: { chooser: Chooser | null; cancelled: b
   const rpId = rpIdOf(probe);
   state.chooser = showChooser(document, { kind: ask.kind, rpId, locked });
   const choice = await state.chooser.answer;
+  // Closing the card with the request is not the user turning it down.
+  if (state.cancelled) return { id: ask.id, outcome: 'fallback' };
   if (choice === 'other') return { id: ask.id, outcome: 'fallback' };
   if (choice === 'dismissed') {
     quiet();
@@ -104,9 +137,11 @@ async function handle(ask: PkAsk, state: { chooser: Chooser | null; cancelled: b
   // From here the app's own prompt bounds the wait (60 s, then the relay's
   // 90 s): the page's timer stops, so an approval that comes in time is not
   // thrown away after a passkey was already stored.
-  document.dispatchEvent(new CustomEvent(PK_STAGE_EVENT, { detail: JSON.stringify({ id: ask.id, stage: 'app' }) }));
+  stage(ask.id, 'app');
   const action = ask.kind === 'create' ? 'passkey_create' : 'passkey_get';
-  const resp = await send(action, ask.payload, locked);
+  state.sent = true;
+  const resp = await send(ask.id, action, ask.payload, locked);
+  if (state.cancelled) return { id: ask.id, outcome: 'fallback' };
   if (resp.ok && resp.payload) return { id: ask.id, outcome: 'ok', result: resp.payload as Record<string, unknown> };
   if (resp.error?.code === 'denied') quiet();
   return { id: ask.id, ...replyFor(resp.error?.code) };

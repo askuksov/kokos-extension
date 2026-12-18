@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-  DENIED_COOLDOWN_MS, PROBE_BUDGET, PROBE_WINDOW_MS, forgetTab, newPasskeyState, pickPayload, routePasskeyMessage,
-  securePageOrigin, type PasskeyDeps,
+  APP_DEADLINE_MS, DENIED_COOLDOWN_MS, PROBE_BUDGET, PROBE_WINDOW_MS, forgetTab, newPasskeyState, pickPayload,
+  routePasskeyCancel, routePasskeyMessage, securePageOrigin, type PasskeyDeps,
 } from './passkey-bridge';
 import type { NmhResponse } from './nmh-client';
 
@@ -9,9 +9,12 @@ const OK: NmhResponse = { id: '1', ok: true, payload: { credentialId: 'AA' } };
 
 function deps(over: Partial<PasskeyDeps> = {}): PasskeyDeps & { request: ReturnType<typeof vi.fn> } {
   let t = 1_000;
+  let ids = 0;
   return {
     ownId: 'ext',
     request: vi.fn(async () => OK),
+    cancel: vi.fn(),
+    newId: () => `c${++ids}`,
     passkeysEnabled: async () => true,
     isEnabled: async () => true,
     hasHostPermission: async () => true,
@@ -23,8 +26,16 @@ function deps(over: Partial<PasskeyDeps> = {}): PasskeyDeps & { request: ReturnT
 }
 
 const sender = { id: 'ext', url: 'https://login.example.com/signin', origin: 'https://login.example.com', frameId: 0, tab: { id: 7 } };
-const msg = (action: string, payload: object = { challenge: 'AQID', origin: 'https://evil.example' }, unlock = false) =>
-  ({ type: 'passkey-request', action, payload, unlock });
+const msg = (action: string, payload: object = { challenge: 'AQID', origin: 'https://evil.example' }, unlock = false, reqId = 'r1') =>
+  ({ type: 'passkey-request', action, payload, unlock, reqId });
+/** A request mock whose first call waits until released; later ones answer at once. */
+function heldRequest() {
+  let release: (r: NmhResponse) => void = () => {};
+  const request = vi.fn()
+    .mockImplementationOnce(() => new Promise<NmhResponse>((r) => { release = r; }))
+    .mockResolvedValue(OK);
+  return { request, release: (r: NmhResponse) => release(r) };
+}
 
 describe('routePasskeyMessage', () => {
   it('ignores other messages', async () => {
@@ -32,10 +43,10 @@ describe('routePasskeyMessage', () => {
   });
 
   it('sets the origin from the browser, never from the page', async () => {
-    const d = deps();
-    await routePasskeyMessage(msg('passkey_get', { origin: 'https://evil.example', topOrigin: 'x', crossOrigin: true }), sender, d);
+    const d = deps({ now: () => 5 });
+    await routePasskeyMessage(msg('passkey_get', { origin: 'https://evil.example', topOrigin: 'x', crossOrigin: true, cancel_id: 'x', deadline_ms: 1 }), sender, d);
     expect(d.request).toHaveBeenCalledWith('https://login.example.com', 'passkey_get',
-      { origin: 'https://login.example.com', crossOrigin: false });
+      { origin: 'https://login.example.com', crossOrigin: false, cancel_id: 'c1', deadline_ms: 5 + APP_DEADLINE_MS });
   });
 
   it('falls back to the origin of sender.url when sender.origin is missing', async () => {
@@ -83,20 +94,66 @@ describe('routePasskeyMessage', () => {
     expect(d.request).not.toHaveBeenCalled();
   });
 
-  it('allows one request per tab at a time', async () => {
-    let release: (r: NmhResponse) => void = () => {};
-    // The first request waits until released; later ones answer at once.
-    const request = vi.fn()
-      .mockImplementationOnce(() => new Promise<NmhResponse>((r) => { release = r; }))
-      .mockResolvedValue(OK);
-    const d = deps({ request });
+  it('keeps one request per tab: a new one takes the old one back', async () => {
+    const held = heldRequest();
+    const d = deps({ request: held.request });
     const first = routePasskeyMessage(msg('passkey_get'), sender, d);
-    // The first request holds the tab once it has reached the app.
     await vi.waitFor(() => expect(d.request).toHaveBeenCalledTimes(1));
-    expect((await routePasskeyMessage(msg('passkey_get'), sender, d))?.error?.code).toBe('denied');
-    release(OK);
-    expect((await first)?.ok).toBe(true);
-    expect((await routePasskeyMessage(msg('passkey_get'), sender, d))?.ok).toBe(true);
+    expect((await routePasskeyMessage(msg('passkey_get', {}, false, 'r2'), sender, d))?.ok).toBe(true);
+    expect(d.cancel).toHaveBeenCalledTimes(1);
+    expect(d.cancel).toHaveBeenCalledWith('https://login.example.com', 'c1');
+    // An approval that still comes in goes to nobody.
+    held.release(OK);
+    expect((await first)?.error?.code).toBe('cancelled');
+    expect(d.state.open.size).toBe(0);
+  });
+
+  it('takes a sent request back when the page cancels it, with no cooldown', async () => {
+    const held = heldRequest();
+    const d = deps({ request: held.request });
+    const first = routePasskeyMessage(msg('passkey_get'), sender, d);
+    await vi.waitFor(() => expect(d.request).toHaveBeenCalledTimes(1));
+    const cancel = { type: 'passkey-cancel', reqId: 'r1' };
+    routePasskeyCancel(cancel, { ...sender, id: 'other' }, d);
+    routePasskeyCancel(cancel, { ...sender, frameId: 2 }, d);
+    routePasskeyCancel(cancel, { ...sender, tab: { id: 8 } }, d);
+    routePasskeyCancel({ type: 'passkey-cancel', reqId: 'r0' }, sender, d);
+    expect(d.cancel).not.toHaveBeenCalled();
+    routePasskeyCancel(cancel, sender, d);
+    expect(d.cancel).toHaveBeenCalledWith('https://login.example.com', 'c1');
+    held.release({ id: '1', ok: false, error: { code: 'denied', message: '' } });
+    expect((await first)?.error?.code).toBe('cancelled');
+    expect((await routePasskeyMessage(msg('passkey_get', {}, false, 'r2'), sender, d))?.ok).toBe(true);
+  });
+
+  it('never sends a request cancelled before it reached the app', async () => {
+    // During the checks.
+    const d = deps();
+    const early = routePasskeyMessage(msg('passkey_get'), sender, d);
+    routePasskeyCancel({ type: 'passkey-cancel', reqId: 'r1' }, sender, d);
+    expect((await early)?.error?.code).toBe('cancelled');
+    expect(d.request).not.toHaveBeenCalled();
+    // During the unlock.
+    let unlocked: (r: NmhResponse) => void = () => {};
+    const u = deps({ unlock: vi.fn(() => new Promise<NmhResponse>((r) => { unlocked = r; })) });
+    const waiting = routePasskeyMessage(msg('passkey_get', {}, true), sender, u);
+    await vi.waitFor(() => expect(u.unlock).toHaveBeenCalledTimes(1));
+    routePasskeyCancel({ type: 'passkey-cancel', reqId: 'r1' }, sender, u);
+    unlocked(OK);
+    expect((await waiting)?.error?.code).toBe('cancelled');
+    expect(u.request).not.toHaveBeenCalled();
+    expect(u.cancel).not.toHaveBeenCalled();
+  });
+
+  it('takes the request back when its tab closes', async () => {
+    const held = heldRequest();
+    const d = deps({ request: held.request });
+    const first = routePasskeyMessage(msg('passkey_create'), sender, d);
+    await vi.waitFor(() => expect(d.request).toHaveBeenCalledTimes(1));
+    forgetTab(d, 7);
+    expect(d.cancel).toHaveBeenCalledWith('https://login.example.com', 'c1');
+    held.release(OK);
+    expect((await first)?.error?.code).toBe('cancelled');
   });
 
   it('cools down after a denial, then asks again', async () => {
@@ -109,7 +166,7 @@ describe('routePasskeyMessage', () => {
     now = DENIED_COOLDOWN_MS + 1;
     await routePasskeyMessage(msg('passkey_get'), sender, d);
     expect(d.request).toHaveBeenCalledTimes(2);
-    forgetTab(d.state, 7);
+    forgetTab(d, 7);
     expect(d.state.deniedAt.size).toBe(0);
   });
 
@@ -124,9 +181,14 @@ describe('routePasskeyMessage', () => {
   });
 
   it('probes without taking the per-tab slot', async () => {
-    const d = deps();
-    d.state.busyTabs.add(7);
+    const held = heldRequest();
+    const d = deps({ request: held.request });
+    const first = routePasskeyMessage(msg('passkey_get'), sender, d);
+    await vi.waitFor(() => expect(d.request).toHaveBeenCalledTimes(1));
     expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.ok).toBe(true);
+    expect(d.cancel).not.toHaveBeenCalled();
+    held.release(OK);
+    expect((await first)?.ok).toBe(true);
   });
 });
 

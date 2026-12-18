@@ -55,20 +55,26 @@ let listQueue: Promise<unknown> = Promise.resolve();
 
 type LockManagerLike = { request<T>(name: string, callback: () => Promise<T>): Promise<T> };
 
+function withLock<T>(name: string, task: () => Promise<T>): Promise<T> {
+  const locks = (globalThis as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
+  return locks ? locks.request(name, task) : task();
+}
+
 function updateList(change: (list: string[]) => string[]): Promise<void> {
   const write = async () => setList(change(await getList()));
-  const locks = (globalThis as { navigator?: { locks?: LockManagerLike } }).navigator?.locks;
-  const run = listQueue.then(() => (locks ? locks.request(LOCK_NAME, write) : write()));
+  const run = listQueue.then(() => withLock(LOCK_NAME, write));
   listQueue = run.catch(() => { /* a failed change must not block later ones */ });
   return run;
 }
 
-// Every passkey (un)registration runs on this one chain, and decides from the
-// switch as it is when its turn comes, so a site enabled while the switch is
-// turned off (or quick on/off clicks) cannot leave scripts behind.
+// Every passkey (un)registration runs on this one chain, under one lock across
+// contexts (the popup and the background both follow the switch), and decides
+// from the switch as it is when its turn comes: a site enabled while the switch
+// is turned off, or quick on/off clicks, cannot leave the scripts out of line.
+const PASSKEY_LOCK_NAME = 'kokos-passkey-scripts';
 let passkeyQueue: Promise<unknown> = Promise.resolve();
 function passkeyTask<T>(task: () => Promise<T>): Promise<T> {
-  const run = passkeyQueue.then(task);
+  const run = passkeyQueue.then(() => withLock(PASSKEY_LOCK_NAME, task));
   passkeyQueue = run.catch(() => { /* keep the chain going */ });
   return run;
 }
@@ -159,11 +165,9 @@ async function registeredPasskeyIds(): Promise<string[]> {
 /** Brings the passkey scripts in line with the switch: on, every enabled site
  * that still has its permission gets them; off, they are removed from every
  * site, including ones no longer in the list. */
-export function syncPasskeyScripts(on?: boolean): Promise<void> {
+export function syncPasskeyScripts(): Promise<void> {
   return passkeyTask(async () => {
-    // The stored switch wins over the hint: a later change may already be in.
-    const enabled = on === undefined ? await passkeysOn() : on && (await passkeysOn());
-    if (!enabled) {
+    if (!(await passkeysOn())) {
       const ids = await registeredPasskeyIds();
       if (ids.length > 0) {
         try { await chrome.scripting.unregisterContentScripts({ ids }); } catch { /* gone already */ }
@@ -243,7 +247,7 @@ export async function reconcile(): Promise<void> {
   }));
   // Off: drop passkey scripts left from before the switch was turned off (or
   // from a site that has since gone).
-  if (!(await passkeysOn())) await syncPasskeyScripts(false);
+  if (!(await passkeysOn())) await syncPasskeyScripts();
 }
 
 /** `onEnabled` gets the origins a grant enabled, so the caller can bring open

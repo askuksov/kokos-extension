@@ -397,9 +397,10 @@ async function renderPasskeysToggle(tab: chrome.tabs.Tab, enabled: boolean): Pro
       await setPasskeysEnabled(!on);
       // The background does the same on the storage change; doing it here too
       // means the reload below already sees the scripts come or go.
-      await syncPasskeyScripts(!on);
+      await syncPasskeyScripts();
     } catch {
-      btn.disabled = false;
+      // The switch may have been written before the failure: show what is stored.
+      await renderPasskeysToggle(tab, enabled);
       return;
     }
     if (tab.id != null) chrome.tabs.reload(tab.id);

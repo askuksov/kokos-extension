@@ -8,7 +8,8 @@
 export const PK_REQ_EVENT = 'kokos-passkey-req';
 export const PK_RES_EVENT = 'kokos-passkey-res';
 export const PK_CANCEL_EVENT = 'kokos-passkey-cancel';
-/** ISOLATED -> MAIN: the request reached the app prompt (`stage: 'app'`). */
+/** ISOLATED -> MAIN: the request arrived (`stage: 'ack'`), then reached the
+ * app prompt (`stage: 'app'`). */
 export const PK_STAGE_EVENT = 'kokos-passkey-stage';
 
 /** MAIN -> ISOLATED. */
@@ -37,6 +38,7 @@ export function replyFor(code: string | undefined): Pick<PkReply, 'outcome' | 'e
   switch (code) {
     case 'invalid_state': return { outcome: 'error', error: 'InvalidStateError' };
     case 'denied':
+    case 'cancelled':
     case 'timeout':
     case 'bad_request':
     case 'internal':
