@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { originPattern, enableSite, disableSite, isEnabled, reconcile, listEnabledSites, siteOriginOf, onOriginsAdded, initSiteAccess } from './site-access';
+import { originPattern, enableSite, disableSite, isEnabled, reconcile, listEnabledSites, siteOriginOf, onOriginsAdded, initSiteAccess, syncPasskeyScripts } from './site-access';
 
 function installFakeChrome(granted: boolean) {
   const store: Record<string, any> = {};
@@ -264,5 +264,53 @@ describe('cross-context serialization (Web Locks)', () => {
     await enableSite('https://b.com/');
     expect(await listEnabledSites()).toEqual(['https://b.com']);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('passkey scripts follow the switch', () => {
+  it('are not registered while passkeys are off', async () => {
+    const ctx = installFakeChrome(true);
+    await enableSite('https://a.example/login');
+    expect(ctx.registered.map((r) => r.id)).toEqual(['kokos-cs:https://a.example/*']);
+  });
+
+  it('are registered with the site, top frame, document_start, when on', async () => {
+    const ctx = installFakeChrome(true);
+    ctx.store.passkeysEnabled = true;
+    await enableSite('https://a.example/login');
+    const main = ctx.registered.find((r) => r.id === 'kokos-pk-main:https://a.example/*');
+    const bridge = ctx.registered.find((r) => r.id === 'kokos-pk-bridge:https://a.example/*');
+    expect(main).toMatchObject({ world: 'MAIN', allFrames: false, runAt: 'document_start', matches: ['https://a.example/*'] });
+    expect(bridge).toMatchObject({ allFrames: false, runAt: 'document_start' });
+    expect(bridge.world).toBeUndefined();
+  });
+
+  it('come and go everywhere with syncPasskeyScripts', async () => {
+    const ctx = installFakeChrome(true);
+    await enableSite('https://a.example/login');
+    await enableSite('https://b.example/login');
+    ctx.store.passkeysEnabled = true;
+    await syncPasskeyScripts(true);
+    expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(4);
+    (chrome.scripting.getRegisteredContentScripts as any).mockImplementation(async () => [...ctx.registered]);
+    ctx.store.passkeysEnabled = false;
+    await syncPasskeyScripts(false);
+    expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(0);
+    expect(ctx.registered).toHaveLength(2);
+  });
+
+  it('a stale "on" hint does not register while the switch is off', async () => {
+    const ctx = installFakeChrome(true);
+    await enableSite('https://a.example/login');
+    await syncPasskeyScripts(true);
+    expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(0);
+  });
+
+  it('leave with the site', async () => {
+    const ctx = installFakeChrome(true);
+    ctx.store.passkeysEnabled = true;
+    await enableSite('https://a.example/login');
+    await disableSite('https://a.example/login');
+    expect(ctx.registered).toHaveLength(0);
   });
 });

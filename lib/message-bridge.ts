@@ -55,6 +55,11 @@ export async function handleBridgeMessage(
   if (msg.action === 'login_password_matches') {
     return { id: 'invalid', ok: false, error: { code: 'denied', message: 'save flow only' } };
   }
+  // Passkeys go through passkey-bridge.ts only (top frame, enabled site,
+  // passkeys turned on, one request per tab), never straight through here.
+  if (msg.action.startsWith('passkey_')) {
+    return { id: 'invalid', ok: false, error: { code: 'denied', message: 'use passkey-request' } };
+  }
   const origin = trusted ? trusted.origin : msg.origin;
   const payload: Record<string, unknown> = { ...(msg.payload ?? {}) };
   if (trusted && URL_ACTIONS.has(msg.action)) payload.url = trusted.url;

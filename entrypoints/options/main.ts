@@ -2,6 +2,7 @@ import { listEnabledSites, disableSite } from '../../lib/site-access';
 import { listIgnoredSaveSites, removeSaveIgnore } from '../../lib/save-ignore';
 import { buildSiteRow, buildToggleRow, createQueue } from '../../lib/options-view';
 import { loadIconPrefs, setShowIcon, listIconHiddenSites, showIconOn, isIconPrefsChange } from '../../lib/icon-prefs';
+import { isPasskeysChange, loadPasskeysEnabled, setPasskeysEnabled } from '../../lib/passkey-prefs';
 import { t } from '../../lib/strings';
 import { LOCAL_CONSENT_KEY, MANAGED_CONSENT_KEY, type ConsentState } from '../../lib/data-consent';
 
@@ -87,6 +88,15 @@ async function renderIcon(): Promise<void> {
   await renderList('icon-hidden-list', listIconHiddenSites, t('optShowIcon'), showIconOn);
 }
 
+// Passkeys switch (beta, off by default). The background registers or removes
+// the passkey scripts when it changes.
+async function renderPasskeys(): Promise<void> {
+  const on = await loadPasskeysEnabled().catch(() => false);
+  const sw = document.getElementById('passkeys-switch')!;
+  sw.textContent = '';
+  sw.appendChild(buildToggleRow(t('optPasskeysToggle'), on, setPasskeysEnabled));
+}
+
 function main(): void {
   const sub = document.getElementById('sub');
   if (sub) sub.textContent = t('optSubtitle');
@@ -95,6 +105,8 @@ function main(): void {
   document.getElementById('icon-h')!.textContent = t('optIconHeading');
   document.getElementById('icon-note')!.textContent = t('optIconNote');
   document.getElementById('icon-hidden-h')!.textContent = t('optIconHiddenHeading');
+  document.getElementById('passkeys-h')!.textContent = t('optPasskeysHeading');
+  document.getElementById('passkeys-note')!.textContent = t('optPasskeysNote');
   void renderConsent();
   // Consent can change while this page is open (Agree in the popup, a new
   // policy): redraw on the storage change and whenever the page is shown again.
@@ -104,9 +116,11 @@ function main(): void {
     }
     // The popup hid or showed the icon for a site while this page is open.
     if (isIconPrefsChange(changes, area)) void renderIcon();
+    if (isPasskeysChange(changes, area)) void renderPasskeys();
   });
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void renderConsent(); });
   void renderIcon();
+  void renderPasskeys();
   void renderList('fill-list', listEnabledSites, t('optDisable'), disableSite);
   void renderList('save-list', listIgnoredSaveSites, t('optReEnable'), removeSaveIgnore);
 }

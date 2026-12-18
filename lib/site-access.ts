@@ -3,9 +3,17 @@
 // records the origin (non-secret) so a browser restart / SW respawn can
 // reconcile. Never over-requests a wildcard eTLD+1 — the app's psl anchor is the
 // real gate. Stores no secret.
+//
+// With passkeys turned on (passkey-prefs.ts), the same sites also get the two
+// passkey scripts: the MAIN-world WebAuthn hook and its ISOLATED relay, top
+// frame only, at document_start. Turned off, they are registered nowhere.
+
+import { loadPasskeysEnabled } from './passkey-prefs';
 
 const STORAGE_KEY = 'enabledSites';
 const CS_ID_PREFIX = 'kokos-cs:';
+const PK_MAIN_PREFIX = 'kokos-pk-main:';
+const PK_BRIDGE_PREFIX = 'kokos-pk-bridge:';
 
 export function contentScriptFile(): string {
   return 'content-scripts/content.js';
@@ -55,7 +63,26 @@ function updateList(change: (list: string[]) => string[]): Promise<void> {
   return run;
 }
 
+// Every passkey (un)registration runs on this one chain, and decides from the
+// switch as it is when its turn comes, so a site enabled while the switch is
+// turned off (or quick on/off clicks) cannot leave scripts behind.
+let passkeyQueue: Promise<unknown> = Promise.resolve();
+function passkeyTask<T>(task: () => Promise<T>): Promise<T> {
+  const run = passkeyQueue.then(task);
+  passkeyQueue = run.catch(() => { /* keep the chain going */ });
+  return run;
+}
+
 async function registerFor(pattern: string): Promise<void> {
+  await registerFillScript(pattern);
+  // The fill script is what makes the site work; a passkey failure must not
+  // undo it. syncPasskeyScripts retries on the next start or switch change.
+  await passkeyTask(async () => {
+    if (await passkeysOn()) await registerPasskeyScripts(pattern);
+  }).catch(() => { /* retried by syncPasskeyScripts */ });
+}
+
+async function registerFillScript(pattern: string): Promise<void> {
   const id = CS_ID_PREFIX + pattern;
   try { await chrome.scripting.unregisterContentScripts({ ids: [id] }); } catch { /* not registered yet */ }
   try {
@@ -77,6 +104,80 @@ async function registerFor(pattern: string): Promise<void> {
 
 async function unregisterFor(pattern: string): Promise<void> {
   try { await chrome.scripting.unregisterContentScripts({ ids: [CS_ID_PREFIX + pattern] }); } catch { /* already gone */ }
+  await passkeyTask(() => unregisterPasskeyScripts(pattern));
+}
+
+// A failed read of the switch counts as off: passkey scripts only ever run when
+// the user turned them on.
+async function passkeysOn(): Promise<boolean> {
+  try { return await loadPasskeysEnabled(); } catch { return false; }
+}
+
+async function unregisterPasskeyScripts(pattern: string): Promise<void> {
+  for (const id of [PK_MAIN_PREFIX + pattern, PK_BRIDGE_PREFIX + pattern]) {
+    try { await chrome.scripting.unregisterContentScripts({ ids: [id] }); } catch { /* not registered */ }
+  }
+}
+
+async function registerPasskeyScripts(pattern: string): Promise<void> {
+  await unregisterPasskeyScripts(pattern);
+  const scripts: chrome.scripting.RegisteredContentScript[] = [
+    {
+      id: PK_BRIDGE_PREFIX + pattern,
+      matches: [pattern],
+      js: ['content-scripts/passkey-bridge.js'],
+      allFrames: false,
+      runAt: 'document_start',
+      persistAcrossSessions: true,
+    },
+    {
+      id: PK_MAIN_PREFIX + pattern,
+      matches: [pattern],
+      js: ['content-scripts/passkey-main.js'],
+      allFrames: false,
+      runAt: 'document_start',
+      world: 'MAIN',
+      persistAcrossSessions: true,
+    },
+  ];
+  try {
+    await chrome.scripting.registerContentScripts(scripts);
+  } catch (e) {
+    // A concurrent enable registered them first: fine when both are there.
+    const ids = scripts.map((x) => x.id);
+    const got = await chrome.scripting.getRegisteredContentScripts({ ids }).catch(() => []);
+    if (got.length !== ids.length) throw e;
+  }
+}
+
+/** Every passkey script registration, whatever site it is for. */
+async function registeredPasskeyIds(): Promise<string[]> {
+  const all = await chrome.scripting.getRegisteredContentScripts().catch(() => []);
+  return all.map((x) => x.id).filter((id) => id.startsWith(PK_MAIN_PREFIX) || id.startsWith(PK_BRIDGE_PREFIX));
+}
+
+/** Brings the passkey scripts in line with the switch: on, every enabled site
+ * that still has its permission gets them; off, they are removed from every
+ * site, including ones no longer in the list. */
+export function syncPasskeyScripts(on?: boolean): Promise<void> {
+  return passkeyTask(async () => {
+    // The stored switch wins over the hint: a later change may already be in.
+    const enabled = on === undefined ? await passkeysOn() : on && (await passkeysOn());
+    if (!enabled) {
+      const ids = await registeredPasskeyIds();
+      if (ids.length > 0) {
+        try { await chrome.scripting.unregisterContentScripts({ ids }); } catch { /* gone already */ }
+      }
+      return;
+    }
+    for (const origin of await getList()) {
+      const pattern = `${origin}/*`;
+      // One site failing must not leave the others without their scripts.
+      try {
+        if (await chrome.permissions.contains({ origins: [pattern] })) await registerPasskeyScripts(pattern);
+      } catch { /* retried on the next start or switch change */ }
+    }
+  });
 }
 
 export async function enableSite(url: string): Promise<boolean> {
@@ -140,6 +241,9 @@ export async function reconcile(): Promise<void> {
     const o = siteOriginOf(p);
     return o !== null && !listed.has(o);
   }));
+  // Off: drop passkey scripts left from before the switch was turned off (or
+  // from a site that has since gone).
+  if (!(await passkeysOn())) await syncPasskeyScripts(false);
 }
 
 /** `onEnabled` gets the origins a grant enabled, so the caller can bring open

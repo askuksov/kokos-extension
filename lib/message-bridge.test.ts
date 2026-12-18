@@ -44,6 +44,19 @@ describe('handleBridgeMessage', () => {
     expect(pm.calls).toHaveLength(0);
   });
 
+  it('refuses passkey actions, which only passkey-bridge may send', async () => {
+    for (const action of ['passkey_probe', 'passkey_create', 'passkey_get']) {
+      const pm = fakePM();
+      const res = await handleBridgeMessage(
+        { type: 'nmh-request', origin: 'https://a.com', action, payload: { challenge: 'AQID' } },
+        pm,
+        { origin: 'https://a.com', url: 'https://a.com/' },
+      );
+      expect(res).toMatchObject({ ok: false, error: { code: 'denied' } });
+      expect(pm.calls).toHaveLength(0);
+    }
+  });
+
   it('defaults an absent payload to an empty object', async () => {
     const pm = fakePM();
     await handleBridgeMessage({ type: 'nmh-request', origin: 'https://a.com', action: 'ping' }, pm);
