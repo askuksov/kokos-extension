@@ -57,6 +57,21 @@ const CSS = `
 .btn:focus-visible, .close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 `;
 
+/** The modal dialog the user is in, or null. Everything outside the topmost
+ * modal dialog is inert, so the card has to go inside it. Focus is always in
+ * that dialog (or a shadow tree in it); failing that, the last one open. */
+function openModal(doc: Document): HTMLElement | null {
+  try {
+    let el = doc.activeElement;
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
+    const focused = el?.closest<HTMLElement>('dialog:modal');
+    if (focused) return focused;
+    return [...doc.querySelectorAll<HTMLElement>('dialog:modal')].pop() ?? null;
+  } catch {
+    return null; // :modal not supported
+  }
+}
+
 /** Shows the card in `doc` and returns its handle. `isTrusted` is injectable
  * for tests; in the page only real user input counts. */
 export function showChooser(doc: Document, opts: ChooserOptions, isTrusted: (e: Event) => boolean = (e) => e.isTrusted): Chooser {
@@ -89,7 +104,14 @@ export function showChooser(doc: Document, opts: ChooserOptions, isTrusted: (e: 
 
   card.append(head, note, row);
   root.append(style, card);
-  (doc.documentElement ?? doc.body)?.appendChild(host);
+  const modal = openModal(doc);
+  (modal ?? doc.documentElement ?? doc.body)?.appendChild(host);
+  if (modal && typeof host.showPopover === 'function') {
+    // In the top layer the dialog's overflow and transforms do not move or clip
+    // the card.
+    host.popover = 'manual';
+    try { host.showPopover(); } catch { /* shown in place */ }
+  }
 
   let settle: (a: ChooserAnswer) => void = () => {};
   const answer = new Promise<ChooserAnswer>((resolve) => { settle = resolve; });

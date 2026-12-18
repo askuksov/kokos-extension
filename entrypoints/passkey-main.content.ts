@@ -26,6 +26,10 @@ function onlySupportedExtensions(ext: unknown): boolean {
 const MAX_WAIT_MS = 180_000;
 const DEFAULT_WAIT_MS = 120_000;
 const MIN_WAIT_MS = 30_000;
+// passkey-bridge acknowledges a request while the event is being dispatched.
+// No acknowledgement means it is not there (the extension was turned off or
+// updated under an open page): the browser's WebAuthn then runs.
+const ACK_WAIT_MS = 1_000;
 
 export default defineContentScript({
   registration: 'runtime',
@@ -46,15 +50,15 @@ function install(creds: CredentialsContainer) {
   const nativeGet = creds.get.bind(creds);
   let seq = 0;
   const pending = new Map<string, (r: PkReply) => void>();
-  // Stops a request's page timer once the app prompt is up.
-  const stopTimers = new Map<string, () => void>();
+  // Told when a request was acknowledged, then when the app prompt is up.
+  const onStage = new Map<string, (stage: unknown) => void>();
 
   document.addEventListener(PK_STAGE_EVENT, (e) => {
     const raw = (e as CustomEvent).detail;
     if (typeof raw !== 'string') return;
     let msg: { id?: unknown; stage?: unknown };
     try { msg = JSON.parse(raw); } catch { return; }
-    if (typeof msg.id === 'string' && msg.stage === 'app') stopTimers.get(msg.id)?.();
+    if (typeof msg.id === 'string') onStage.get(msg.id)?.(msg.stage);
   });
 
   document.addEventListener(PK_RES_EVENT, (e) => {
@@ -80,7 +84,8 @@ function install(creds: CredentialsContainer) {
       const cancel = () => document.dispatchEvent(new CustomEvent(PK_CANCEL_EVENT, { detail: JSON.stringify({ id }) }));
       const cleanup = () => {
         clearTimeout(timer);
-        stopTimers.delete(id);
+        clearTimeout(ackTimer);
+        onStage.delete(id);
         signal?.removeEventListener('abort', onAbort);
       };
       const timer = setTimeout(() => {
@@ -89,6 +94,12 @@ function install(creds: CredentialsContainer) {
         cancel();
         reject(new DOMException('The operation either timed out or was not allowed.', 'NotAllowedError'));
       }, waitMs(timeout));
+      const ackTimer = setTimeout(() => {
+        pending.delete(id);
+        cleanup();
+        cancel();
+        resolve({ id, outcome: 'fallback' });
+      }, ACK_WAIT_MS);
       const onAbort = () => {
         pending.delete(id);
         cleanup();
@@ -96,7 +107,10 @@ function install(creds: CredentialsContainer) {
         reject(abortError(signal!));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
-      stopTimers.set(id, () => clearTimeout(timer));
+      onStage.set(id, (stage) => {
+        clearTimeout(ackTimer);
+        if (stage === 'app') clearTimeout(timer);
+      });
       pending.set(id, (r) => { cleanup(); resolve(r); });
       document.dispatchEvent(new CustomEvent(PK_REQ_EVENT, { detail: JSON.stringify({ id, kind, payload }) }));
     });
