@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
-import { DENIED_COOLDOWN_MS, forgetTab, newPasskeyState, pickPayload, routePasskeyMessage, securePageOrigin, type PasskeyDeps } from './passkey-bridge';
+import {
+  DENIED_COOLDOWN_MS, PROBE_BUDGET, PROBE_WINDOW_MS, forgetTab, newPasskeyState, pickPayload, routePasskeyMessage,
+  securePageOrigin, type PasskeyDeps,
+} from './passkey-bridge';
 import type { NmhResponse } from './nmh-client';
 
 const OK: NmhResponse = { id: '1', ok: true, payload: { credentialId: 'AA' } };
@@ -131,6 +134,22 @@ describe('pickPayload', () => {
   });
   it('refuses an oversized request', () => {
     expect(pickPayload('passkey_get', { challenge: 'x'.repeat(70_000) })).toBeNull();
+  });
+});
+
+describe('probe budget', () => {
+  it('allows PROBE_BUDGET probes per window per tab, then refuses', async () => {
+    let now = 0;
+    const d = deps({ now: () => now });
+    for (let i = 0; i < PROBE_BUDGET; i++) {
+      expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.ok).toBe(true);
+    }
+    expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.error?.code).toBe('denied');
+    now = PROBE_WINDOW_MS;
+    expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.ok).toBe(true);
+  });
+  it('never passes the page allow list in a probe', () => {
+    expect(pickPayload('passkey_probe', { rpId: 'a', allowCredentials: [{ id: 'AA' }] })).toEqual({ rpId: 'a' });
   });
 });
 
