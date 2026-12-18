@@ -16,15 +16,21 @@ export const PASSKEY_ACTIONS = new Set(['passkey_probe', 'passkey_create', 'pass
 // is refused without asking for a moment, so a page cannot loop the prompt.
 export const DENIED_COOLDOWN_MS = 10_000;
 
+/** Most probes one tab may send per PROBE_WINDOW_MS, hits and misses alike. */
+export const PROBE_BUDGET = 10;
+export const PROBE_WINDOW_MS = 60_000;
+
 export interface PasskeyState {
   /** Tabs with a create/get in flight (one at a time per tab). */
   busyTabs: Set<number>;
+  /** Tab -> times of its recent probes. */
+  probes: Map<number, number[]>;
   /** Tab -> when Kokos last answered 'denied' there. */
   deniedAt: Map<number, number>;
 }
 
 export function newPasskeyState(): PasskeyState {
-  return { busyTabs: new Set(), deniedAt: new Map() };
+  return { busyTabs: new Set(), deniedAt: new Map(), probes: new Map() };
 }
 
 export interface PasskeyDeps {
@@ -125,7 +131,14 @@ export async function routePasskeyMessage(msg: unknown, sender: PasskeySenderLik
   if (denied !== undefined && deps.now() - denied < DENIED_COOLDOWN_MS) {
     return err('denied', 'turned down a moment ago');
   }
-  if (msg.action === 'passkey_probe') return deps.request(origin, msg.action, payload);
+  if (msg.action === 'passkey_probe') {
+    const now = deps.now();
+    const recent = (s.probes.get(tabId) ?? []).filter((t) => now - t < PROBE_WINDOW_MS);
+    if (recent.length >= PROBE_BUDGET) return err('denied', 'too many passkey requests');
+    recent.push(now);
+    s.probes.set(tabId, recent);
+    return deps.request(origin, msg.action, payload);
+  }
   if (s.busyTabs.has(tabId)) return err('denied', 'another passkey request is open on this tab');
   s.busyTabs.add(tabId);
   try {
@@ -147,7 +160,7 @@ export async function routePasskeyMessage(msg: unknown, sender: PasskeySenderLik
 // The request fields the app reads, per action; nothing else from the page is
 // passed on.
 const FIELDS: Record<string, string[]> = {
-  passkey_probe: ['purpose', 'rpId', 'allowCredentials', 'userVerification'],
+  passkey_probe: ['purpose', 'rpId', 'userVerification'],
   passkey_create: ['rp', 'user', 'challenge', 'pubKeyCredParams', 'excludeCredentials', 'authenticatorSelection', 'attestation'],
   passkey_get: ['rpId', 'challenge', 'allowCredentials', 'userVerification'],
 };
@@ -170,4 +183,5 @@ export function pickPayload(action: string, raw: Record<string, unknown>): Recor
 export function forgetTab(state: PasskeyState, tabId: number): void {
   state.busyTabs.delete(tabId);
   state.deniedAt.delete(tabId);
+  state.probes.delete(tabId);
 }

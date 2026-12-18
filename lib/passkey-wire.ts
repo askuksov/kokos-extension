@@ -61,7 +61,10 @@ export function parseAsk(raw: unknown): PkAsk | null {
 }
 
 /** The probe a request needs before anything is shown: whether a vault can
- * take a new passkey (create) or holds one for the site (get). */
+ * take a new passkey (create) or holds one for the site (get). The page's
+ * allowCredentials are not sent: a page could otherwise test its account ids
+ * one by one to learn who the visitor is. The probe says only whether Kokos
+ * has any passkey for the site; the real request filters by the list. */
 export function probePayload(ask: PkAsk): Record<string, unknown> {
   const p = ask.payload;
   if (ask.kind === 'create') {
@@ -69,5 +72,5 @@ export function probePayload(ask: PkAsk): Record<string, unknown> {
     const sel = (p.authenticatorSelection ?? {}) as Record<string, unknown>;
     return { purpose: 'create', rpId: rp.id, userVerification: sel?.userVerification };
   }
-  return { purpose: 'get', rpId: p.rpId, allowCredentials: p.allowCredentials, userVerification: p.userVerification };
+  return { purpose: 'get', rpId: p.rpId, userVerification: p.userVerification };
 }

@@ -31,6 +31,6 @@ describe('probePayload', () => {
     const create = probePayload({ id: 'a', kind: 'create', payload: { rp: { id: 'a.example' }, challenge: 'x', authenticatorSelection: { userVerification: 'required' } } });
     expect(create).toEqual({ purpose: 'create', rpId: 'a.example', userVerification: 'required' });
     const get = probePayload({ id: 'a', kind: 'get', payload: { rpId: 'a.example', challenge: 'x', allowCredentials: [{ id: 'AA' }] } });
-    expect(get).toEqual({ purpose: 'get', rpId: 'a.example', allowCredentials: [{ id: 'AA' }], userVerification: undefined });
+    expect(get).toEqual({ purpose: 'get', rpId: 'a.example', userVerification: undefined });
   });
 });
