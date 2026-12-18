@@ -16,8 +16,10 @@ export const LOCAL_CONSENT_KEY = 'dataConsent';
 /** Error code of a request the gate refused. Local to the extension, never sent by the app. */
 export const CONSENT_REQUIRED = 'consent_required';
 
-/** Requests that carry no user data: no page address, no login, no secret. */
-const FREE_ACTIONS = new Set(['ping', 'get_status', 'generate_password']);
+/** Requests that carry no user data: no page address, no login, no secret.
+ * passkey_cancel names a request by a random id and has to get through after
+ * consent was withdrawn, to take back one sent before. */
+const FREE_ACTIONS = new Set(['ping', 'get_status', 'generate_password', 'passkey_cancel']);
 
 export function isFreeAction(action: string): boolean {
   return FREE_ACTIONS.has(action);
