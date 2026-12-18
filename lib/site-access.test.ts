@@ -290,20 +290,36 @@ describe('passkey scripts follow the switch', () => {
     await enableSite('https://a.example/login');
     await enableSite('https://b.example/login');
     ctx.store.passkeysEnabled = true;
-    await syncPasskeyScripts(true);
+    await syncPasskeyScripts();
     expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(4);
     (chrome.scripting.getRegisteredContentScripts as any).mockImplementation(async () => [...ctx.registered]);
     ctx.store.passkeysEnabled = false;
-    await syncPasskeyScripts(false);
+    await syncPasskeyScripts();
     expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(0);
     expect(ctx.registered).toHaveLength(2);
   });
 
-  it('a stale "on" hint does not register while the switch is off', async () => {
+  it('follow the switch as it is when the sync runs, under the cross-context lock', async () => {
     const ctx = installFakeChrome(true);
     await enableSite('https://a.example/login');
-    await syncPasskeyScripts(true);
-    expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(0);
+    const held: Array<() => void> = [];
+    const request = vi.fn(async (_name: string, task: () => Promise<unknown>) => {
+      await new Promise<void>((r) => { held.push(r); });
+      return task();
+    });
+    vi.stubGlobal('navigator', { locks: { request } });
+    try {
+      // Asked for while off; another context turned it on before the lock came.
+      const sync = syncPasskeyScripts();
+      await vi.waitFor(() => expect(held).toHaveLength(1));
+      expect(request).toHaveBeenCalledWith('kokos-passkey-scripts', expect.any(Function));
+      ctx.store.passkeysEnabled = true;
+      held[0]!();
+      await sync;
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(ctx.registered.filter((r) => r.id.startsWith('kokos-pk-'))).toHaveLength(2);
   });
 
   it('leave with the site', async () => {
