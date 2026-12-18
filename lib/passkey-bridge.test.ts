@@ -85,7 +85,11 @@ describe('routePasskeyMessage', () => {
 
   it('allows one request per tab at a time', async () => {
     let release: (r: NmhResponse) => void = () => {};
-    const d = deps({ request: vi.fn(() => new Promise<NmhResponse>((r) => { release = r; })) });
+    // The first request waits until released; later ones answer at once.
+    const request = vi.fn()
+      .mockImplementationOnce(() => new Promise<NmhResponse>((r) => { release = r; }))
+      .mockResolvedValue(OK);
+    const d = deps({ request });
     const first = routePasskeyMessage(msg('passkey_get'), sender, d);
     // The first request holds the tab once it has reached the app.
     await vi.waitFor(() => expect(d.request).toHaveBeenCalledTimes(1));
