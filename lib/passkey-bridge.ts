@@ -37,19 +37,33 @@ interface OpenRequest {
   cancelled: boolean;
 }
 
-export interface PasskeyState {
-  /** Tab -> its create/get in flight (one at a time per tab). */
-  open: Map<number, OpenRequest>;
-  /** Tab -> id of a request cancelled before it got its slot. */
-  cancelledEarly: Map<number, string>;
-  /** Tab -> times of its recent probes. */
-  probes: Map<number, number[]>;
-  /** Tab -> when Kokos last answered 'denied' there. */
-  deniedAt: Map<number, number>;
+interface TabState {
+  /** Its create/get in flight (one at a time per tab). */
+  open: OpenRequest | null;
+  /** Ids of requests cancelled before they got the slot. */
+  cancelledEarly: Set<string>;
+  /** Times of its recent probes. */
+  probes: number[];
+  /** When Kokos last answered 'denied' there. */
+  deniedAt: number | null;
+  /** The tab is gone: a request still in the checks stops there. */
+  closed: boolean;
 }
 
+/** What is known about each tab that asked; dropped when the tab closes. */
+export type PasskeyState = Map<number, TabState>;
+
 export function newPasskeyState(): PasskeyState {
-  return { open: new Map(), cancelledEarly: new Map(), deniedAt: new Map(), probes: new Map() };
+  return new Map();
+}
+
+function tabState(state: PasskeyState, tabId: number): TabState {
+  let tab = state.get(tabId);
+  if (!tab) {
+    tab = { open: null, cancelledEarly: new Set(), probes: [], deniedAt: null, closed: false };
+    state.set(tabId, tab);
+  }
+  return tab;
 }
 
 export interface PasskeyDeps {
@@ -113,8 +127,8 @@ export function securePageOrigin(origin: string | undefined): string | null {
 }
 
 /** Every check that does not depend on the app. Returns the trusted origin
- * and tab, or the refusal. */
-async function admit(sender: PasskeySenderLike | undefined, deps: PasskeyDeps): Promise<{ origin: string; url: string; tabId: number } | NmhResponse> {
+ * and the tab's state, or the refusal. */
+async function admit(sender: PasskeySenderLike | undefined, deps: PasskeyDeps): Promise<{ origin: string; url: string; tab: TabState } | NmhResponse> {
   if (!sender || sender.id !== deps.ownId) return err('denied', 'unknown sender');
   const tabId = sender.tab?.id;
   if (typeof tabId !== 'number' || sender.frameId !== 0) return err('denied', 'top frame of a tab only');
@@ -127,6 +141,8 @@ async function admit(sender: PasskeySenderLike | undefined, deps: PasskeyDeps): 
   }
   const origin = securePageOrigin(pageOrigin);
   if (!origin || !url) return err('denied', 'not a secure page');
+  // Taken before the first wait, so a tab closed during the checks is noticed.
+  const tab = tabState(deps.state, tabId);
   try {
     if (!(await deps.passkeysEnabled())) return err('denied', 'passkeys are turned off');
     if (!(await deps.isEnabled(url))) return err('denied', 'Kokos is not enabled on this site');
@@ -134,7 +150,8 @@ async function admit(sender: PasskeySenderLike | undefined, deps: PasskeyDeps): 
   } catch {
     return err('denied', 'could not check this site');
   }
-  return { origin, url, tabId };
+  if (tab.closed) return err('cancelled', 'the tab is closed');
+  return { origin, url, tab };
 }
 
 /** Routes `{ type: 'passkey-request' }`; null for other messages. */
@@ -143,7 +160,7 @@ export async function routePasskeyMessage(msg: unknown, sender: PasskeySenderLik
   if (!PASSKEY_ACTIONS.has(msg.action)) return err('bad_request', 'not a passkey action');
   const admitted = await admit(sender, deps);
   if ('ok' in admitted) return admitted;
-  const { origin, url, tabId } = admitted;
+  const { origin, url, tab } = admitted;
 
   const payload = pickPayload(msg.action, msg.payload);
   if (!payload) return err('bad_request', 'passkey request too large');
@@ -151,56 +168,51 @@ export async function routePasskeyMessage(msg: unknown, sender: PasskeySenderLik
   payload.origin = origin;
   payload.crossOrigin = false;
 
-  const s = deps.state;
-  const denied = s.deniedAt.get(tabId);
-  if (denied !== undefined && deps.now() - denied < DENIED_COOLDOWN_MS) {
+  if (tab.deniedAt !== null && deps.now() - tab.deniedAt < DENIED_COOLDOWN_MS) {
     return err('denied', 'turned down a moment ago');
   }
   if (msg.action === 'passkey_probe') {
     const now = deps.now();
-    const recent = (s.probes.get(tabId) ?? []).filter((t) => now - t < PROBE_WINDOW_MS);
+    const recent = tab.probes.filter((t) => now - t < PROBE_WINDOW_MS);
     if (recent.length >= PROBE_BUDGET) return err('denied', 'too many passkey requests');
     recent.push(now);
-    s.probes.set(tabId, recent);
+    tab.probes = recent;
     return deps.request(origin, msg.action, payload);
   }
   const reqId = typeof msg.reqId === 'string' ? msg.reqId : '';
-  if (reqId && s.cancelledEarly.get(tabId) === reqId) {
-    s.cancelledEarly.delete(tabId);
-    return err('cancelled', 'the page gave the request up');
-  }
+  if (tab.cancelledEarly.delete(reqId)) return err('cancelled', 'the page gave the request up');
   // The content script sends one at a time per page, so a request still open
   // here belongs to a page that gave it up or is gone.
-  cancelOpen(deps, tabId);
+  cancelOpen(deps, tab);
   const open: OpenRequest = { origin, cancelId: deps.newId(), reqId, sent: false, cancelled: false };
-  s.open.set(tabId, open);
+  tab.open = open;
   try {
     if (msg.unlock === true) {
       const unlocked = await deps.unlock(url);
+      if (open.cancelled) return err('cancelled', 'the page gave the request up');
       if (!unlocked.ok) {
-        if (unlocked.error?.code === 'denied') s.deniedAt.set(tabId, deps.now());
+        if (unlocked.error?.code === 'denied') tab.deniedAt = deps.now();
         return unlocked;
       }
     }
-    if (open.cancelled) return err('cancelled', 'the page gave the request up');
     payload.cancel_id = open.cancelId;
     payload.deadline_ms = deps.now() + APP_DEADLINE_MS;
     open.sent = true;
     const resp = await deps.request(origin, msg.action, payload);
     if (open.cancelled) return err('cancelled', 'the page gave the request up');
-    if (!resp.ok && resp.error?.code === 'denied') s.deniedAt.set(tabId, deps.now());
+    if (!resp.ok && resp.error?.code === 'denied') tab.deniedAt = deps.now();
     return resp;
   } finally {
-    if (s.open.get(tabId) === open) s.open.delete(tabId);
+    if (tab.open === open) tab.open = null;
   }
 }
 
 /** Takes back the tab's open request: its app prompt closes, and nothing is
  * signed or stored for a page that no longer waits. */
-function cancelOpen(deps: PasskeyDeps, tabId: number): void {
-  const open = deps.state.open.get(tabId);
+function cancelOpen(deps: PasskeyDeps, tab: TabState): void {
+  const open = tab.open;
   if (!open) return;
-  deps.state.open.delete(tabId);
+  tab.open = null;
   open.cancelled = true;
   if (open.sent) deps.cancel(open.origin, open.cancelId);
 }
@@ -212,9 +224,11 @@ export function routePasskeyCancel(msg: unknown, sender: PasskeySenderLike | und
   if (typeof reqId !== 'string' || !reqId) return;
   const tabId = sender?.tab?.id;
   if (!sender || sender.id !== deps.ownId || typeof tabId !== 'number' || sender.frameId !== 0) return;
-  if (deps.state.open.get(tabId)?.reqId === reqId) cancelOpen(deps, tabId);
+  const tab = deps.state.get(tabId);
+  if (!tab) return;
+  if (tab.open?.reqId === reqId) cancelOpen(deps, tab);
   // Still in the checks above: remembered until it asks for its slot.
-  else deps.state.cancelledEarly.set(tabId, reqId);
+  else tab.cancelledEarly.add(reqId);
 }
 
 // The request fields the app reads, per action; nothing else from the page is
@@ -241,9 +255,9 @@ export function pickPayload(action: string, raw: Record<string, unknown>): Recor
 
 /** Takes back a closed tab's request and forgets the tab. */
 export function forgetTab(deps: PasskeyDeps, tabId: number): void {
-  cancelOpen(deps, tabId);
-  const { state } = deps;
-  state.cancelledEarly.delete(tabId);
-  state.deniedAt.delete(tabId);
-  state.probes.delete(tabId);
+  const tab = deps.state.get(tabId);
+  if (!tab) return;
+  cancelOpen(deps, tab);
+  tab.closed = true;
+  deps.state.delete(tabId);
 }
