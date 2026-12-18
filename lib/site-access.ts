@@ -174,8 +174,13 @@ export function syncPasskeyScripts(): Promise<void> {
       }
       return;
     }
+    // The popup and the background both sync after one switch change. A site
+    // that has its scripts keeps them: taking them away and putting them back
+    // would miss a page loading in between.
+    const have = new Set(await registeredPasskeyIds());
     for (const origin of await getList()) {
       const pattern = `${origin}/*`;
+      if (have.has(PK_MAIN_PREFIX + pattern) && have.has(PK_BRIDGE_PREFIX + pattern)) continue;
       // One site failing must not leave the others without their scripts.
       try {
         if (await chrome.permissions.contains({ origins: [pattern] })) await registerPasskeyScripts(pattern);

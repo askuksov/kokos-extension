@@ -105,7 +105,7 @@ describe('routePasskeyMessage', () => {
     // An approval that still comes in goes to nobody.
     held.release(OK);
     expect((await first)?.error?.code).toBe('cancelled');
-    expect(d.state.open.size).toBe(0);
+    expect(d.state.get(7)?.open).toBeNull();
   });
 
   it('takes a sent request back when the page cancels it, with no cooldown', async () => {
@@ -145,6 +145,36 @@ describe('routePasskeyMessage', () => {
     expect(u.cancel).not.toHaveBeenCalled();
   });
 
+  it('a cancel during the unlock starts no cooldown, even if the unlock is turned down', async () => {
+    let unlocked: (r: NmhResponse) => void = () => {};
+    const d = deps({ unlock: vi.fn(() => new Promise<NmhResponse>((r) => { unlocked = r; })) });
+    const waiting = routePasskeyMessage(msg('passkey_get', {}, true), sender, d);
+    await vi.waitFor(() => expect(d.unlock).toHaveBeenCalledTimes(1));
+    routePasskeyCancel({ type: 'passkey-cancel', reqId: 'r1' }, sender, d);
+    unlocked({ id: 'u', ok: false, error: { code: 'denied', message: '' } });
+    expect((await waiting)?.error?.code).toBe('cancelled');
+    expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.ok).toBe(true);
+  });
+
+  it('remembers every request cancelled during the checks', async () => {
+    const d = deps();
+    const both = [1, 2].map((n) => routePasskeyMessage(msg('passkey_get', {}, false, `r${n}`), sender, d));
+    for (const n of [1, 2]) routePasskeyCancel({ type: 'passkey-cancel', reqId: `r${n}` }, sender, d);
+    for (const r of await Promise.all(both)) expect(r?.error?.code).toBe('cancelled');
+    expect(d.request).not.toHaveBeenCalled();
+  });
+
+  it('stops a request or probe whose tab closes during the checks', async () => {
+    for (const action of ['passkey_get', 'passkey_probe']) {
+      const d = deps();
+      const r = routePasskeyMessage(msg(action), sender, d);
+      forgetTab(d, 7);
+      expect((await r)?.error?.code).toBe('cancelled');
+      expect(d.request).not.toHaveBeenCalled();
+      expect(d.state.size).toBe(0);
+    }
+  });
+
   it('takes the request back when its tab closes', async () => {
     const held = heldRequest();
     const d = deps({ request: held.request });
@@ -167,7 +197,7 @@ describe('routePasskeyMessage', () => {
     await routePasskeyMessage(msg('passkey_get'), sender, d);
     expect(d.request).toHaveBeenCalledTimes(2);
     forgetTab(d, 7);
-    expect(d.state.deniedAt.size).toBe(0);
+    expect(d.state.size).toBe(0);
   });
 
   it('unlocks first when asked, and stops if the unlock fails', async () => {

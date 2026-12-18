@@ -59,13 +59,19 @@ const CSS = `
 
 /** The modal dialog the user is in, or null. Everything outside the topmost
  * modal dialog is inert, so the card has to go inside it. Focus is always in
- * that dialog (or a shadow tree in it); failing that, the last one open. */
+ * that dialog (or a shadow tree in it, at any depth); failing that, the last
+ * one open. */
 function openModal(doc: Document): HTMLElement | null {
   try {
     let el = doc.activeElement;
     while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement;
-    const focused = el?.closest<HTMLElement>('dialog:modal');
-    if (focused) return focused;
+    // closest() stops at a shadow root: go on from its host.
+    while (el) {
+      const modal = el.closest<HTMLElement>('dialog:modal');
+      if (modal) return modal;
+      const root = el.getRootNode();
+      el = root instanceof ShadowRoot ? root.host : null;
+    }
     return [...doc.querySelectorAll<HTMLElement>('dialog:modal')].pop() ?? null;
   } catch {
     return null; // :modal not supported
