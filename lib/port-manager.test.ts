@@ -115,11 +115,11 @@ describe('PortManager', () => {
     const f = makeFakePort();
     const pm = new PortManager(() => f.port, { keepaliveMs: 20_000, idleMs: 30_000 });
     const p = pm.request('https://a.com', 'get_secret', { entry_id: 'x' });
-    expect(vi.getTimerCount()).toBe(1); // keepalive interval armed
+    expect(vi.getTimerCount()).toBe(2); // keepalive interval + the request's own timeout
     const req = f.lastRealRequest();
     f.reply({ id: req.id, ok: true, payload: {} });
     await p;
-    // Interval actually cleared, not just re-guarded; the one timer left is the idle close.
+    // Both actually cleared, not just re-guarded; the one timer left is the idle close.
     expect(vi.getTimerCount()).toBe(1);
     vi.advanceTimersByTime(30_000);
     expect(vi.getTimerCount()).toBe(0);
@@ -159,7 +159,8 @@ describe('PortManager', () => {
 
   it('never idle-closes a port while a request is still in flight', () => {
     const f = makeFakePort();
-    const pm = new PortManager(() => f.port, { idleMs: 30_000, keepaliveMs: 20_000 });
+    // The request's own timeout is out of the way: this is about the idle close.
+    const pm = new PortManager(() => f.port, { idleMs: 30_000, keepaliveMs: 20_000, requestTimeoutMs: 10 * 60_000 });
     pm.request('https://a.com', 'get_secret', { entry_id: 'x' }); // e.g. waiting on the app's confirm prompt
     vi.advanceTimersByTime(5 * 60_000);
     expect(pm.openOrigins).toContain('https://a.com');
@@ -278,6 +279,9 @@ describe('PortManager onDisconnect generation guard', () => {
   });
 
   describe('request timeout', () => {
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
     it('resolves a timeout envelope when the host never replies', async () => {
       const f = makeFakePort();
       const pm = new PortManager(() => f.port, { requestTimeoutMs: 1000 });
