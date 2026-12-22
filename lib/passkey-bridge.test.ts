@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
-  APP_DEADLINE_MS, DENIED_COOLDOWN_MS, PROBE_BUDGET, PROBE_WINDOW_MS, forgetTab, newPasskeyState, pickPayload,
+  APP_DEADLINE_MS, DENIED_COOLDOWN_MS, PROBE_BUDGET, PROBE_WINDOW_MS, SIGNAL_BUDGET, forgetTab, newPasskeyState, pickPayload,
   routePasskeyCancel, routePasskeyMessage, securePageOrigin, type PasskeyDeps,
 } from './passkey-bridge';
 import type { NmhResponse } from './nmh-client';
@@ -246,6 +246,53 @@ describe('probe budget', () => {
   });
   it('never passes the page allow list in a probe', () => {
     expect(pickPayload('passkey_probe', { rpId: 'a', allowCredentials: [{ id: 'AA' }] })).toEqual({ rpId: 'a' });
+  });
+});
+
+describe('passkey_list', () => {
+  it('shares the probe budget and takes no slot', async () => {
+    let now = 0;
+    const d = deps({ now: () => now });
+    for (let i = 0; i < PROBE_BUDGET / 2; i++) {
+      expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.ok).toBe(true);
+      expect((await routePasskeyMessage(msg('passkey_list', { rpId: 'example.com' }), sender, d))?.ok).toBe(true);
+    }
+    expect((await routePasskeyMessage(msg('passkey_list'), sender, d))?.error?.code).toBe('denied');
+    expect(d.state.get(7)?.open).toBeNull();
+  });
+  it('passes the allow list: the list goes to the extension, not the page', () => {
+    expect(pickPayload('passkey_list', { rpId: 'a', allowCredentials: [{ id: 'AA' }], challenge: 'x' }))
+      .toEqual({ rpId: 'a', allowCredentials: [{ id: 'AA' }] });
+  });
+  it('passes the picked passkey id with a get', () => {
+    expect(pickPayload('passkey_get', { rpId: 'a', challenge: 'x', passkeyId: 'p1', other: 1 }))
+      .toEqual({ rpId: 'a', challenge: 'x', passkeyId: 'p1' });
+  });
+});
+
+describe('passkey_signal', () => {
+  it('has its own budget and is not held back by the cooldown', async () => {
+    let now = 0;
+    const answers: NmhResponse[] = [{ id: '1', ok: false, error: { code: 'denied', message: '' } }];
+    const d = deps({ request: vi.fn(async () => answers.shift() ?? OK), now: () => now });
+    await routePasskeyMessage(msg('passkey_get'), sender, d);
+    now = 1;
+    for (let i = 0; i < SIGNAL_BUDGET; i++) {
+      expect((await routePasskeyMessage(msg('passkey_signal', { kind: 'unknown', rpId: 'a', credentialId: 'AA' }), sender, d))?.ok).toBe(true);
+    }
+    expect((await routePasskeyMessage(msg('passkey_signal', { kind: 'unknown' }), sender, d))?.error?.code).toBe('denied');
+    expect((await routePasskeyMessage(msg('passkey_probe'), sender, d))?.error?.code).toBe('denied');
+    now = PROBE_WINDOW_MS + 1;
+    expect((await routePasskeyMessage(msg('passkey_signal', { kind: 'unknown' }), sender, d))?.ok).toBe(true);
+  });
+  it('passes only the signal fields, with the origin from the browser', async () => {
+    const d = deps();
+    await routePasskeyMessage(msg('passkey_signal', {
+      kind: 'accepted', rpId: 'example.com', userId: 'AQ', allAcceptedCredentialIds: ['AA'], origin: 'https://evil.example', challenge: 'x',
+    }), sender, d);
+    expect(d.request).toHaveBeenCalledWith('https://login.example.com', 'passkey_signal', {
+      kind: 'accepted', rpId: 'example.com', userId: 'AQ', allAcceptedCredentialIds: ['AA'], origin: 'https://login.example.com', crossOrigin: false,
+    });
   });
 });
 

@@ -5,6 +5,11 @@
 // (Kokos or another device) and then the app. When Kokos does not take the
 // request, the browser's own WebAuthn runs as if Kokos were not here.
 //
+// A conditional get (passkeys in the username field's autofill) runs the
+// browser's own and Kokos's side by side: whichever list the user picks from
+// answers, and the other is called off. The Signal API calls reach the
+// browser and Kokos both.
+//
 // Nothing here is trusted: the page owns this world and can read or call
 // everything in it. It can only ever get a signature for its own origin: the
 // background sets the origin from the browser, the app checks the rpId against
@@ -77,8 +82,15 @@ function install(creds: CredentialsContainer) {
     return Math.min(MAX_WAIT_MS, Math.max(MIN_WAIT_MS, n));
   }
 
-  function ask(kind: 'create' | 'get', payload: object, timeout: unknown, signal?: AbortSignal | null): Promise<PkReply> {
+  function ask(
+    kind: 'create' | 'get' | 'conditional',
+    payload: object,
+    timeout: unknown,
+    signal?: AbortSignal | null,
+    onId?: (id: string) => void,
+  ): Promise<PkReply> {
     const id = `pk-${Date.now()}-${++seq}`;
+    onId?.(id);
     return new Promise((resolve, reject) => {
       if (signal?.aborted) { reject(abortError(signal)); return; }
       const cancel = () => document.dispatchEvent(new CustomEvent(PK_CANCEL_EVENT, { detail: JSON.stringify({ id }) }));
@@ -88,7 +100,8 @@ function install(creds: CredentialsContainer) {
         onStage.delete(id);
         signal?.removeEventListener('abort', onAbort);
       };
-      const timer = setTimeout(() => {
+      // A conditional request waits as long as the page keeps it open.
+      const timer = kind === 'conditional' ? undefined : setTimeout(() => {
         pending.delete(id);
         cleanup();
         cancel();
@@ -145,25 +158,85 @@ function install(creds: CredentialsContainer) {
   const get = async function get(options?: CredentialRequestOptions): Promise<Credential | null> {
     const pk = options?.publicKey;
     if (!pk) return nativeGet(options);
-    // Conditional UI (passkeys in the username field's autofill) is not
-    // offered by Kokos yet: the browser keeps it.
-    if (options?.mediation === 'conditional') return nativeGet(options);
     if (!onlySupportedExtensions(pk.extensions)) return nativeGet(options);
     let payload: object;
     try {
-      payload = {
-        rpId: pk.rpId,
-        challenge: b64u(pk.challenge),
-        allowCredentials: (pk.allowCredentials ?? []).map((c) => ({ type: c.type, id: b64u(c.id) })),
-        userVerification: pk.userVerification ?? 'preferred',
-      };
+      payload = getPayload(pk);
     } catch {
       return nativeGet(options);
     }
+    if (options?.mediation === 'conditional') return conditionalGet(options, payload);
     const r = await ask('get', payload, pk.timeout, options?.signal);
     if (r.outcome === 'ok' && r.result) return assertionCredential(r.result);
     return settle(r, () => nativeGet(options));
   };
+
+  function getPayload(pk: PublicKeyCredentialRequestOptions): object {
+    return {
+      rpId: pk.rpId,
+      challenge: b64u(pk.challenge),
+      allowCredentials: (pk.allowCredentials ?? []).map((c) => ({ type: c.type, id: b64u(c.id) })),
+      userVerification: pk.userVerification ?? 'preferred',
+    };
+  }
+
+  // Both lists at once: the browser's (its own and other providers'
+  // passkeys) and Kokos's (in the field's Kokos list). The first credential
+  // wins and the other side is called off; the request fails only when both
+  // have ended without one, with the browser's error.
+  function conditionalGet(options: CredentialRequestOptions, payload: object): Promise<Credential | null> {
+    const pageSignal = options.signal ?? null;
+    if (pageSignal?.aborted) return Promise.reject(abortError(pageSignal));
+    const nativeAc = new AbortController();
+    const onPageAbort = () => nativeAc.abort(pageSignal!.reason);
+    pageSignal?.addEventListener('abort', onPageAbort, { once: true });
+    let ourId: string | null = null;
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let nativeEnded = false;
+      let nativeError: unknown = null;
+      let oursEnded = false;
+      const finish = () => {
+        done = true;
+        pageSignal?.removeEventListener('abort', onPageAbort);
+      };
+      nativeGet({ ...options, signal: nativeAc.signal }).then(
+        (cred) => {
+          if (done) return;
+          finish();
+          if (ourId && !oursEnded) document.dispatchEvent(new CustomEvent(PK_CANCEL_EVENT, { detail: JSON.stringify({ id: ourId }) }));
+          resolve(cred);
+        },
+        (e) => {
+          nativeEnded = true;
+          nativeError = e;
+          if (done) return;
+          if (pageSignal?.aborted) { finish(); reject(abortError(pageSignal)); return; }
+          if (oursEnded) { finish(); reject(e); }
+        },
+      );
+      ask('conditional', payload, undefined, pageSignal, (id) => { ourId = id; }).then(
+        (r) => {
+          oursEnded = true;
+          if (done) return;
+          if (r.outcome === 'ok' && r.result) {
+            finish();
+            nativeAc.abort(new DOMException('Another passkey was picked.', 'AbortError'));
+            resolve(assertionCredential(r.result));
+            return;
+          }
+          if (nativeEnded) { finish(); reject(nativeError); }
+        },
+        (e) => {
+          oursEnded = true;
+          if (done) return;
+          finish();
+          nativeAc.abort(pageSignal?.reason);
+          reject(e);
+        },
+      );
+    });
+  }
 
   function settle(r: PkReply, native: () => Promise<Credential | null>): Promise<Credential | null> {
     if (r.outcome === 'error') {
@@ -182,29 +255,77 @@ function install(creds: CredentialsContainer) {
   Object.defineProperty(creds, 'get', { value: get, configurable: true, writable: true });
 
   // Kokos verifies the user itself (vault password, Touch ID or Windows
-  // Hello), so a site may offer passkeys. Conditional UI is the browser's
-  // feature, which Kokos does not take part in yet: reported as unavailable so
-  // the site uses a modal sign-in that Kokos can answer.
+  // Hello), so a site may offer passkeys, and it takes part in conditional
+  // UI (its own list in the username field). Conditional create (saving a
+  // passkey after a password sign-in without asking) is not offered.
   const PKC = PublicKeyCredential as unknown as Record<string, unknown>;
   const nativeCaps = typeof PKC.getClientCapabilities === 'function'
     ? (PKC.getClientCapabilities as () => Promise<Record<string, boolean>>).bind(PublicKeyCredential)
     : null;
   defineStatic(PKC, 'isUserVerifyingPlatformAuthenticatorAvailable', async () => true);
-  defineStatic(PKC, 'isConditionalMediationAvailable', async () => false);
+  defineStatic(PKC, 'isConditionalMediationAvailable', async () => true);
   if (nativeCaps) {
     defineStatic(PKC, 'getClientCapabilities', async () => {
       let caps: Record<string, boolean> = {};
       try { caps = { ...(await nativeCaps()) }; } catch { /* keep the defaults below */ }
       return {
         ...caps,
-        conditionalGet: false,
+        conditionalGet: true,
         conditionalCreate: false,
         passkeyPlatformAuthenticator: true,
         userVerifyingPlatformAuthenticator: true,
+        signalUnknownCredential: true,
+        signalAllAcceptedCredentials: true,
+        signalCurrentUserDetails: true,
       };
     });
   }
+
+  // The Signal API: the site tells its passkey providers that a passkey is
+  // gone, which ones are still valid, or the account's new name. Kokos hides
+  // or brings back its own passkeys and renames them; nothing is deleted.
+  // The browser's own call runs too and gives the page its answer (where the
+  // browser has none, as Firefox, the call simply succeeds).
+  for (const [name, kind, pick] of SIGNALS) {
+    const native = typeof PKC[name] === 'function'
+      ? (PKC[name] as (o: unknown) => Promise<void>).bind(PublicKeyCredential)
+      : null;
+    defineStatic(PKC, name, async (options: unknown) => {
+      let payload: Record<string, unknown> | null = null;
+      try { payload = pick(options); } catch { payload = null; }
+      if (payload) {
+        const detail = JSON.stringify({ id: `pk-${Date.now()}-${++seq}`, kind: 'signal', payload: { kind, ...payload } });
+        document.dispatchEvent(new CustomEvent(PK_REQ_EVENT, { detail }));
+      }
+      if (native) return native(options);
+      if (!payload) throw new TypeError(`${name}: bad options`);
+      return undefined;
+    });
+  }
 }
+
+const str = (v: unknown): string => {
+  if (typeof v !== 'string') throw new TypeError('not a string');
+  return v;
+};
+
+// Each Signal API method, the kind the app knows it by, and the fields it
+// reads (base64url strings, as the API takes them).
+const SIGNALS: ReadonlyArray<[string, string, (o: unknown) => Record<string, unknown>]> = [
+  ['signalUnknownCredential', 'unknown', (o) => {
+    const r = o as Record<string, unknown>;
+    return { rpId: str(r.rpId), credentialId: str(r.credentialId) };
+  }],
+  ['signalAllAcceptedCredentials', 'accepted', (o) => {
+    const r = o as Record<string, unknown>;
+    if (!Array.isArray(r.allAcceptedCredentialIds)) throw new TypeError('not a list');
+    return { rpId: str(r.rpId), userId: str(r.userId), allAcceptedCredentialIds: r.allAcceptedCredentialIds.map(str) };
+  }],
+  ['signalCurrentUserDetails', 'details', (o) => {
+    const r = o as Record<string, unknown>;
+    return { rpId: str(r.rpId), userId: str(r.userId), name: str(r.name), displayName: str(r.displayName) };
+  }],
+];
 
 function defineStatic(target: Record<string, unknown>, name: string, value: unknown) {
   try { Object.defineProperty(target, name, { value, configurable: true, writable: true }); } catch { /* frozen */ }

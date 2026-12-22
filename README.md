@@ -14,8 +14,12 @@ Neither the extension nor the host makes any network request.
 Passkeys (beta, off by default): turned on in the extension's settings, Kokos
 can save and use websites' passkeys on the sites you enabled. The extension
 hooks `navigator.credentials` in the page's top frame and asks you there
-whether to use Kokos or another device; the app then asks for approval and
-signs. The page origin is always the browser's, never the page's claim. See
+whether to use Kokos or another device; the app then asks for approval (unless
+you allowed the site there) and signs. In a site's account field, the field's
+Kokos list also offers its passkeys, next to the browser's own suggestions.
+The WebAuthn Signal API reaches Kokos too, which hides passkeys a site no
+longer knows. The page origin is always the browser's, never the page's claim.
+See
 [the user guide](https://github.com/askuksov/kokos-app/blob/main/docs/passkeys.md).
 
 ## Setup

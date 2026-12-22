@@ -7,10 +7,16 @@
 // Anything else hands the request back to the browser's own WebAuthn. The
 // background sets the page origin from the browser and runs every check
 // (passkey-bridge.ts); nothing the page sends is trusted here either.
+//
+// A conditional request (passkeys in the username field's list) waits here
+// for the user to pick a passkey in that list, which content.ts draws (see
+// PK_CONDITIONAL_KEY); the browser's own list keeps running next to it.
+// Signal API calls go to the app with no answer.
 
 import type { NmhResponse } from '../lib/nmh-client';
 import {
-  PK_CANCEL_EVENT, PK_REQ_EVENT, PK_RES_EVENT, PK_STAGE_EVENT, parseAsk, probePayload, replyFor, type PkAsk, type PkReply,
+  PK_CANCEL_EVENT, PK_CONDITIONAL_KEY, PK_REQ_EVENT, PK_RES_EVENT, PK_STAGE_EVENT, listItems, listPayload, parseAsk,
+  probePayload, replyFor, type PkAsk, type PkConditional, type PkPickOutcome, type PkReply,
 } from '../lib/passkey-wire';
 
 // After the user closes the card, or Kokos turns a request down, further
@@ -29,6 +35,11 @@ export default defineContentScript({
     // One request at a time per page; a second one while the first is open
     // is turned down, as a browser does.
     let active: Request | null = null;
+    // The conditional request, apart from `active`: a page keeps it open
+    // while it may also start a modal one.
+    let conditional: Conditional | null = null;
+    const watchers: Array<() => void> = [];
+    const changed = () => { for (const cb of watchers) { try { cb(); } catch { /* a watcher's own problem */ } } };
     let quietUntil = 0;
     const quiet = () => { quietUntil = Date.now() + QUIET_MS; };
 
@@ -41,11 +52,30 @@ export default defineContentScript({
       let id: unknown;
       try { id = typeof raw === 'string' ? JSON.parse(raw)?.id : undefined; } catch { return; }
       if (active && active.id === id) abandon(active);
+      if (conditional && conditional.id === id) {
+        endConditional();
+        // Settles the page-side wait (the browser's own list may have won).
+        reply({ id: id as string, outcome: 'fallback' });
+      }
     });
+
+    function endConditional(): void {
+      const c = conditional;
+      if (!c) return;
+      conditional = null;
+      c.cancelled = true;
+      if (c.sent) sendCancel(c.id);
+      changed();
+    }
 
     // The page is going away: nobody is left to take the answer. A page that
     // comes back from the back/forward cache finds its request ended.
     window.addEventListener('pagehide', () => {
+      if (conditional) {
+        const { id } = conditional;
+        endConditional();
+        reply({ id, outcome: 'error', error: 'NotAllowedError' });
+      }
       if (!active) return;
       const { id } = active;
       abandon(active);
@@ -64,6 +94,22 @@ export default defineContentScript({
       const ask = parseAsk((e as CustomEvent).detail);
       if (!ask) return;
       stage(ask.id, 'ack');
+      if (ask.kind === 'signal') {
+        // Nothing comes back to the page: the browser's own answer is what it gets.
+        void send(ask.id, 'passkey_signal', ask.payload);
+        return;
+      }
+      if (ask.kind === 'conditional') {
+        // A newer conditional request replaces the old one, as in a browser.
+        if (conditional) {
+          const old = conditional.id;
+          endConditional();
+          reply({ id: old, outcome: 'fallback' });
+        }
+        conditional = { id: ask.id, ask, sent: false, cancelled: false, picking: false };
+        changed();
+        return;
+      }
       if (active || Date.now() < quietUntil) {
         reply({ id: ask.id, outcome: 'error', error: 'NotAllowedError' });
         return;
@@ -78,8 +124,56 @@ export default defineContentScript({
         if (active === state) active = null;
       });
     });
+
+    const api: PkConditional = {
+      pending: () => conditional !== null,
+      async list() {
+        const c = conditional;
+        if (!c) return { ok: true, items: [], request: null };
+        const resp = await send(c.id, 'passkey_list', listPayload(c.ask));
+        if (!resp.ok) return { ok: false, code: resp.error?.code ?? 'internal' };
+        return { ok: true, items: listItems(resp.payload), request: c.id };
+      },
+      async pick(passkeyId: string, request: string | null): Promise<PkPickOutcome> {
+        const c = conditional;
+        // A modal request holds the tab's one slot in the background; a list
+        // drawn for an older request does not answer this one.
+        if (!c || c.id !== request || c.picking || active) return 'gone';
+        c.picking = true;
+        stage(c.id, 'app');
+        c.sent = true;
+        const resp = await send(c.id, 'passkey_get', { ...c.ask.payload, passkeyId });
+        c.picking = false;
+        if (c.cancelled || conditional !== c) return 'gone';
+        if (resp.ok && resp.payload) {
+          conditional = null;
+          reply({ id: c.id, outcome: 'ok', result: resp.payload as Record<string, unknown> });
+          changed();
+          return 'ok';
+        }
+        // The request stays open: the user may pick again, or use the
+        // browser's own list.
+        c.sent = false;
+        const code = resp.error?.code;
+        if (code === 'denied') return 'denied';
+        if (code === 'cancelled') return 'gone';
+        return 'error';
+      },
+      onChange(cb) { watchers.push(cb); },
+    };
+    (globalThis as Record<string, unknown>)[PK_CONDITIONAL_KEY] = api;
   },
 });
+
+interface Conditional {
+  id: string;
+  ask: PkAsk;
+  /** A passkey_get for it went to the background. */
+  sent: boolean;
+  cancelled: boolean;
+  /** A pick is in flight. */
+  picking: boolean;
+}
 
 interface Request {
   id: string;
@@ -123,7 +217,7 @@ async function handle(ask: PkAsk, state: Request, quiet: () => void): Promise<Pk
   if (!probe.ok && !locked) return { id: ask.id, outcome: 'fallback' };
 
   const rpId = rpIdOf(probe);
-  state.chooser = showChooser(document, { kind: ask.kind, rpId, locked });
+  state.chooser = showChooser(document, { kind: ask.kind === 'create' ? 'create' : 'get', rpId, locked });
   const choice = await state.chooser.answer;
   // Closing the card with the request is not the user turning it down.
   if (state.cancelled) return { id: ask.id, outcome: 'fallback' };
@@ -140,7 +234,9 @@ async function handle(ask: PkAsk, state: Request, quiet: () => void): Promise<Pk
   stage(ask.id, 'app');
   const action = ask.kind === 'create' ? 'passkey_create' : 'passkey_get';
   state.sent = true;
-  const resp = await send(ask.id, action, ask.payload, locked);
+  // A picked passkey comes only from the field's list, never from the page.
+  const { passkeyId: _picked, ...payload } = ask.payload;
+  const resp = await send(ask.id, action, payload, locked);
   if (state.cancelled) return { id: ask.id, outcome: 'fallback' };
   if (resp.ok && resp.payload) return { id: ask.id, outcome: 'ok', result: resp.payload as Record<string, unknown> };
   if (resp.error?.code === 'denied') quiet();

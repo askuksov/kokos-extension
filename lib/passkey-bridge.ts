@@ -10,7 +10,11 @@
 
 import type { NmhResponse } from './nmh-client';
 
-export const PASSKEY_ACTIONS = new Set(['passkey_probe', 'passkey_create', 'passkey_get']);
+export const PASSKEY_ACTIONS = new Set(['passkey_probe', 'passkey_list', 'passkey_signal', 'passkey_create', 'passkey_get']);
+
+/** Actions answered at once, with no prompt and no slot: what Kokos could
+ * offer (probe, list) and the Signal API. Each is budgeted per tab. */
+const QUICK_ACTIONS = new Set(['passkey_probe', 'passkey_list', 'passkey_signal']);
 
 // After the user turns a request down in Kokos, the next one from the same tab
 // is refused without asking for a moment, so a page cannot loop the prompt.
@@ -21,9 +25,13 @@ export const DENIED_COOLDOWN_MS = 10_000;
 // manager's 100 s, so nothing is signed or stored once those have given up.
 export const APP_DEADLINE_MS = 85_000;
 
-/** Most probes one tab may send per PROBE_WINDOW_MS, hits and misses alike. */
+/** Most probes and lists one tab may send per PROBE_WINDOW_MS, hits and
+ * misses alike. */
 export const PROBE_BUDGET = 10;
 export const PROBE_WINDOW_MS = 60_000;
+/** Most Signal API calls one tab may send per PROBE_WINDOW_MS: a site sends a
+ * few after a sign-in or on a settings page. */
+export const SIGNAL_BUDGET = 10;
 
 /** A create/get in flight. */
 interface OpenRequest {
@@ -42,8 +50,10 @@ interface TabState {
   open: OpenRequest | null;
   /** Ids of requests cancelled before they got the slot. */
   cancelledEarly: Set<string>;
-  /** Times of its recent probes. */
+  /** Times of its recent probes and lists. */
   probes: number[];
+  /** Times of its recent signals. */
+  signals: number[];
   /** When Kokos last answered 'denied' there. */
   deniedAt: number | null;
   /** The tab is gone: a request still in the checks stops there. */
@@ -60,7 +70,7 @@ export function newPasskeyState(): PasskeyState {
 function tabState(state: PasskeyState, tabId: number): TabState {
   let tab = state.get(tabId);
   if (!tab) {
-    tab = { open: null, cancelledEarly: new Set(), probes: [], deniedAt: null, closed: false };
+    tab = { open: null, cancelledEarly: new Set(), probes: [], signals: [], deniedAt: null, closed: false };
     state.set(tabId, tab);
   }
   return tab;
@@ -168,10 +178,20 @@ export async function routePasskeyMessage(msg: unknown, sender: PasskeySenderLik
   payload.origin = origin;
   payload.crossOrigin = false;
 
+  // A signal is the site's own bookkeeping, not a request to the user: the
+  // cooldown after a refusal does not hold it back.
+  if (msg.action === 'passkey_signal') {
+    const now = deps.now();
+    const recent = tab.signals.filter((t) => now - t < PROBE_WINDOW_MS);
+    if (recent.length >= SIGNAL_BUDGET) return err('denied', 'too many passkey signals');
+    recent.push(now);
+    tab.signals = recent;
+    return deps.request(origin, msg.action, payload);
+  }
   if (tab.deniedAt !== null && deps.now() - tab.deniedAt < DENIED_COOLDOWN_MS) {
     return err('denied', 'turned down a moment ago');
   }
-  if (msg.action === 'passkey_probe') {
+  if (QUICK_ACTIONS.has(msg.action)) {
     const now = deps.now();
     const recent = tab.probes.filter((t) => now - t < PROBE_WINDOW_MS);
     if (recent.length >= PROBE_BUDGET) return err('denied', 'too many passkey requests');
@@ -235,8 +255,10 @@ export function routePasskeyCancel(msg: unknown, sender: PasskeySenderLike | und
 // passed on.
 const FIELDS: Record<string, string[]> = {
   passkey_probe: ['purpose', 'rpId', 'userVerification'],
+  passkey_list: ['rpId', 'allowCredentials', 'userVerification'],
+  passkey_signal: ['kind', 'rpId', 'credentialId', 'userId', 'allAcceptedCredentialIds', 'name', 'displayName'],
   passkey_create: ['rp', 'user', 'challenge', 'pubKeyCredParams', 'excludeCredentials', 'authenticatorSelection', 'attestation'],
-  passkey_get: ['rpId', 'challenge', 'allowCredentials', 'userVerification'],
+  passkey_get: ['rpId', 'challenge', 'allowCredentials', 'userVerification', 'passkeyId'],
 };
 
 // A WebAuthn request is a few kilobytes; anything far larger is not one.

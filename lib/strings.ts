@@ -80,14 +80,15 @@ export const STRINGS = {
   pkUnlockKokos: 'Unlock Kokos',
   pkOtherDevice: 'Another device',
   pkLocked: 'Kokos is locked. Unlock it to use your passkey, or use another device.',
-  pkBeta: 'Kokos passkeys are in beta. You confirm every use in the Kokos app.',
+  pkBeta: 'Kokos passkeys are in beta. The Kokos app asks you to confirm, unless you allowed this site there.',
+  pkSignInFailed: 'Could not sign in with the passkey. Try again or use another one.',
   pkClose: 'Close',
   // popup + options — passkeys switch
   passkeysTurnOn: 'Use Kokos for passkeys (beta)',
   passkeysTurnOff: 'Stop using Kokos for passkeys',
   optPasskeysHeading: 'Passkeys (beta)',
   optPasskeysToggle: 'Use Kokos for passkeys on the sites where Kokos is enabled',
-  optPasskeysNote: 'Sites then offer to save passkeys in Kokos and to sign in with them; you confirm every use in the Kokos app. While this is off, sites use the browser’s own passkeys. Reload open pages after changing it.',
+  optPasskeysNote: 'Sites then offer to save passkeys in Kokos and to sign in with them, also from the Kokos list in the account field; the Kokos app asks you to confirm, unless you allowed the site there. While this is off, sites use the browser’s own passkeys. Reload open pages after changing it.',
   // popup + options — data sharing consent (Firefox, installed by policy)
   consentTitle: 'Agree to data sharing',
   consentIntro: 'Your organization installed Kokos. Before it can fill or save logins, it needs your agreement to pass this data to the Kokos app:',
