@@ -257,8 +257,8 @@ const FIELDS: Record<string, string[]> = {
   passkey_probe: ['purpose', 'rpId', 'userVerification'],
   passkey_list: ['rpId', 'allowCredentials', 'userVerification'],
   passkey_signal: ['kind', 'rpId', 'credentialId', 'userId', 'allAcceptedCredentialIds', 'name', 'displayName'],
-  passkey_create: ['rp', 'user', 'challenge', 'pubKeyCredParams', 'excludeCredentials', 'authenticatorSelection', 'attestation'],
-  passkey_get: ['rpId', 'challenge', 'allowCredentials', 'userVerification', 'passkeyId'],
+  passkey_create: ['rp', 'user', 'challenge', 'pubKeyCredParams', 'excludeCredentials', 'authenticatorSelection', 'attestation', 'prf'],
+  passkey_get: ['rpId', 'challenge', 'allowCredentials', 'userVerification', 'passkeyId', 'prf'],
 };
 
 // A WebAuthn request is a few kilobytes; anything far larger is not one.
