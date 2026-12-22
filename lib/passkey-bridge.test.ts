@@ -227,6 +227,10 @@ describe('pickPayload', () => {
     expect(pickPayload('passkey_get', { rpId: 'a', challenge: 'c', evil: 1, origin: 'x' })).toEqual({ rpId: 'a', challenge: 'c' });
     expect(pickPayload('passkey_create', { rp: { id: 'a' }, user: {}, topOrigin: 'x' })).toEqual({ rp: { id: 'a' }, user: {} });
     expect(pickPayload('get_secret', { entry_id: 'e' })).toEqual({});
+    const prf = { eval: { first: 'AQID' } };
+    expect(pickPayload('passkey_get', { rpId: 'a', prf })).toEqual({ rpId: 'a', prf });
+    expect(pickPayload('passkey_create', { rp: { id: 'a' }, prf })).toEqual({ rp: { id: 'a' }, prf });
+    expect(pickPayload('passkey_list', { rpId: 'a', prf })).toEqual({ rpId: 'a' });
   });
   it('refuses an oversized request', () => {
     expect(pickPayload('passkey_get', { challenge: 'x'.repeat(70_000) })).toBeNull();

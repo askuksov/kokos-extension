@@ -16,16 +16,9 @@
 // it and builds clientDataJSON itself, and the user approves in the app.
 
 import { PK_CANCEL_EVENT, PK_REQ_EVENT, PK_RES_EVENT, PK_STAGE_EVENT, type PkReply } from '../lib/passkey-wire';
-
-// The only extension Kokos answers. A request with any other (prf, largeBlob,
-// appid…) goes to the browser, which can return its result.
-const SUPPORTED_EXTENSIONS = new Set(['credProps']);
-
-function onlySupportedExtensions(ext: unknown): boolean {
-  if (ext === undefined || ext === null) return true;
-  if (typeof ext !== 'object') return false;
-  return Object.keys(ext).every((k) => SUPPORTED_EXTENSIONS.has(k));
-}
+import {
+  b64u, buf, copyResults, extensionResults, onlySupportedExtensions, prfForCreate, prfForGet,
+} from '../lib/passkey-ext';
 
 // The longest wait for the user (overlay + app prompt), whatever the page asks.
 const MAX_WAIT_MS = 180_000;
@@ -132,8 +125,10 @@ function install(creds: CredentialsContainer) {
   const create = async function create(options?: CredentialCreationOptions): Promise<Credential | null> {
     const pk = options?.publicKey;
     if (!pk || !onlySupportedExtensions(pk.extensions)) return nativeCreate(options);
-    let payload: object;
+    let payload: Record<string, unknown>;
+    let prf: Record<string, unknown> | null;
     try {
+      prf = prfForCreate(pk.extensions);
       payload = {
         rp: { id: pk.rp?.id, name: pk.rp?.name },
         user: { id: b64u(pk.user.id), name: pk.user.name, displayName: pk.user.displayName },
@@ -143,6 +138,7 @@ function install(creds: CredentialsContainer) {
         authenticatorSelection: pk.authenticatorSelection ?? null,
         attestation: pk.attestation ?? 'none',
       };
+      if (prf) payload.prf = prf;
     } catch {
       // Malformed options: the browser reports them the standard way.
       return nativeCreate(options);
@@ -150,7 +146,7 @@ function install(creds: CredentialsContainer) {
     const r = await ask('create', payload, pk.timeout, options?.signal);
     if (r.outcome === 'ok' && r.result) {
       const credProps = !!(pk.extensions as Record<string, unknown> | undefined)?.credProps;
-      return attestationCredential(r.result, credProps);
+      return attestationCredential(r.result, { credProps, prf: prf !== null });
     }
     return settle(r, () => nativeCreate(options));
   };
@@ -159,32 +155,37 @@ function install(creds: CredentialsContainer) {
     const pk = options?.publicKey;
     if (!pk) return nativeGet(options);
     if (!onlySupportedExtensions(pk.extensions)) return nativeGet(options);
-    let payload: object;
+    let payload: Record<string, unknown>;
     try {
       payload = getPayload(pk);
     } catch {
       return nativeGet(options);
     }
-    if (options?.mediation === 'conditional') return conditionalGet(options, payload);
+    const prf = 'prf' in payload;
+    if (options?.mediation === 'conditional') return conditionalGet(options, payload, prf);
     const r = await ask('get', payload, pk.timeout, options?.signal);
-    if (r.outcome === 'ok' && r.result) return assertionCredential(r.result);
+    if (r.outcome === 'ok' && r.result) return assertionCredential(r.result, prf);
     return settle(r, () => nativeGet(options));
   };
 
-  function getPayload(pk: PublicKeyCredentialRequestOptions): object {
-    return {
+  function getPayload(pk: PublicKeyCredentialRequestOptions): Record<string, unknown> {
+    const allow = (pk.allowCredentials ?? []).map((c) => ({ type: c.type, id: b64u(c.id) }));
+    const payload: Record<string, unknown> = {
       rpId: pk.rpId,
       challenge: b64u(pk.challenge),
-      allowCredentials: (pk.allowCredentials ?? []).map((c) => ({ type: c.type, id: b64u(c.id) })),
+      allowCredentials: allow,
       userVerification: pk.userVerification ?? 'preferred',
     };
+    const prf = prfForGet(pk.extensions, allow.map((c) => c.id));
+    if (prf) payload.prf = prf;
+    return payload;
   }
 
   // Both lists at once: the browser's (its own and other providers'
   // passkeys) and Kokos's (in the field's Kokos list). The first credential
   // wins and the other side is called off; the request fails only when both
   // have ended without one, with the browser's error.
-  function conditionalGet(options: CredentialRequestOptions, payload: object): Promise<Credential | null> {
+  function conditionalGet(options: CredentialRequestOptions, payload: object, prf: boolean): Promise<Credential | null> {
     const pageSignal = options.signal ?? null;
     if (pageSignal?.aborted) return Promise.reject(abortError(pageSignal));
     const nativeAc = new AbortController();
@@ -222,7 +223,7 @@ function install(creds: CredentialsContainer) {
           if (r.outcome === 'ok' && r.result) {
             finish();
             nativeAc.abort(new DOMException('Another passkey was picked.', 'AbortError'));
-            resolve(assertionCredential(r.result));
+            resolve(assertionCredential(r.result, prf));
             return;
           }
           if (nativeEnded) { finish(); reject(nativeError); }
@@ -277,6 +278,8 @@ function install(creds: CredentialsContainer) {
         signalUnknownCredential: true,
         signalAllAcceptedCredentials: true,
         signalCurrentUserDetails: true,
+        'extension:credProps': true,
+        'extension:prf': true,
       };
     });
   }
@@ -341,7 +344,7 @@ function define(target: object, props: Record<string, unknown>) {
   }
 }
 
-function attestationCredential(r: Record<string, unknown>, credProps: boolean): PublicKeyCredential {
+function attestationCredential(r: Record<string, unknown>, asked: { credProps: boolean; prf: boolean }): PublicKeyCredential {
   const clientDataJSON = buf(r.clientDataJSON);
   const attestationObject = buf(r.attestationObject);
   const authenticatorData = buf(r.authenticatorData);
@@ -357,19 +360,19 @@ function attestationCredential(r: Record<string, unknown>, credProps: boolean): 
     getPublicKey: () => publicKey.slice(0),
     getPublicKeyAlgorithm: () => alg,
   });
-  const ext = credProps ? { credProps: { rk: true } } : {};
+  const ext = extensionResults(r, { ...asked, create: true });
   const id = String(r.credentialId);
   const json = () => ({
-    id, rawId: id, type: 'public-key', authenticatorAttachment: 'platform', clientExtensionResults: ext,
+    id, rawId: id, type: 'public-key', authenticatorAttachment: 'platform', clientExtensionResults: structuredClone(ext.json),
     response: {
       clientDataJSON: r.clientDataJSON, attestationObject: r.attestationObject, authenticatorData: r.authenticatorData,
-      transports, publicKey: r.publicKey, publicKeyAlgorithm: alg,
+      transports: [...transports], publicKey: r.publicKey, publicKeyAlgorithm: alg,
     },
   });
-  return credential(id, response, ext, json);
+  return credential(id, response, ext.results, json);
 }
 
-function assertionCredential(r: Record<string, unknown>): PublicKeyCredential {
+function assertionCredential(r: Record<string, unknown>, prf: boolean): PublicKeyCredential {
   const response = Object.create(AuthenticatorAssertionResponse.prototype);
   const userHandle = typeof r.userHandle === 'string' && r.userHandle ? buf(r.userHandle) : null;
   define(response, {
@@ -378,18 +381,19 @@ function assertionCredential(r: Record<string, unknown>): PublicKeyCredential {
     signature: buf(r.signature),
     userHandle,
   });
+  const ext = extensionResults(r, { prf });
   const id = String(r.credentialId);
   const json = () => ({
-    id, rawId: id, type: 'public-key', authenticatorAttachment: 'platform', clientExtensionResults: {},
+    id, rawId: id, type: 'public-key', authenticatorAttachment: 'platform', clientExtensionResults: structuredClone(ext.json),
     response: {
       clientDataJSON: r.clientDataJSON, authenticatorData: r.authenticatorData,
       signature: r.signature, userHandle: r.userHandle || undefined,
     },
   });
-  return credential(id, response, {}, json);
+  return credential(id, response, ext.results, json);
 }
 
-function credential(id: string, response: object, ext: object, toJSON: () => object): PublicKeyCredential {
+function credential(id: string, response: object, ext: Record<string, unknown>, toJSON: () => object): PublicKeyCredential {
   const cred = Object.create(PublicKeyCredential.prototype);
   define(cred, {
     id,
@@ -397,27 +401,9 @@ function credential(id: string, response: object, ext: object, toJSON: () => obj
     type: 'public-key',
     authenticatorAttachment: 'platform',
     response,
-    getClientExtensionResults: () => ({ ...ext }),
+    getClientExtensionResults: () => copyResults(ext),
     toJSON,
   });
   return cred as PublicKeyCredential;
 }
 
-function b64u(src: BufferSource): string {
-  // ArrayBuffer.isView, not instanceof: a buffer made in another frame has
-  // another realm's ArrayBuffer.
-  const bytes = ArrayBuffer.isView(src)
-    ? new Uint8Array(src.buffer, src.byteOffset, src.byteLength)
-    : new Uint8Array(src as ArrayBuffer);
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function buf(v: unknown): ArrayBuffer {
-  const s = String(v ?? '').replace(/-/g, '+').replace(/_/g, '/');
-  const bin = atob(s + '='.repeat((4 - (s.length % 4)) % 4));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out.buffer;
-}
