@@ -12,11 +12,50 @@ export const PK_CANCEL_EVENT = 'kokos-passkey-cancel';
  * app prompt (`stage: 'app'`). */
 export const PK_STAGE_EVENT = 'kokos-passkey-stage';
 
-/** MAIN -> ISOLATED. */
+/** MAIN -> ISOLATED.
+ * - create / get: a modal request; the page waits for the answer;
+ * - conditional: a get with `mediation: 'conditional'`, answered when the user
+ *   picks a passkey in the username field's list (or never);
+ * - signal: the WebAuthn Signal API, no answer. */
+export type PkKind = 'create' | 'get' | 'conditional' | 'signal';
+
 export interface PkAsk {
   id: string;
-  kind: 'create' | 'get';
+  kind: PkKind;
   payload: Record<string, unknown>;
+}
+
+const KINDS: ReadonlySet<string> = new Set<PkKind>(['create', 'get', 'conditional', 'signal']);
+
+/** Where passkey-bridge leaves the conditional request for the username
+ * field's list (content.ts). Both run in the extension's isolated world of the
+ * top frame, which the page cannot see. */
+export const PK_CONDITIONAL_KEY = '__kokosPasskeyConditional';
+
+/** A passkey offered in the username field's list (no key, no credential id). */
+export interface PkListItem {
+  id: string;
+  userName: string | null;
+  userDisplayName: string | null;
+  title: string;
+}
+
+/** How a pick in the list ended. */
+export type PkPickOutcome = 'ok' | 'denied' | 'gone' | 'error';
+
+/** The conditional request as the list sees it. */
+export interface PkConditional {
+  /** A conditional request is waiting. */
+  pending(): boolean;
+  /** Its passkeys, or the app's error (`locked` included). `request` names
+   * the conditional request the list was drawn for. */
+  list(): Promise<{ ok: true; items: PkListItem[]; request: string | null } | { ok: false; code: string }>;
+  /** Signs in with the picked passkey; the app asks as for any sign-in.
+   * 'gone' when `request` is no longer the page's conditional request: a row
+   * from an older list never answers a newer request. */
+  pick(id: string, request: string | null): Promise<PkPickOutcome>;
+  /** Told when a conditional request starts or ends. */
+  onChange(cb: () => void): void;
 }
 
 /** ISOLATED -> MAIN.
@@ -57,9 +96,32 @@ export function parseAsk(raw: unknown): PkAsk | null {
   try { m = JSON.parse(raw); } catch { return null; }
   if (typeof m !== 'object' || m === null) return null;
   if (typeof m.id !== 'string' || m.id.length === 0 || m.id.length > 100) return null;
-  if (m.kind !== 'create' && m.kind !== 'get') return null;
+  if (typeof m.kind !== 'string' || !KINDS.has(m.kind)) return null;
   if (typeof m.payload !== 'object' || m.payload === null || Array.isArray(m.payload)) return null;
-  return { id: m.id, kind: m.kind, payload: m.payload as Record<string, unknown> };
+  return { id: m.id, kind: m.kind as PkKind, payload: m.payload as Record<string, unknown> };
+}
+
+/** The `passkey_list` payload for a conditional request. Unlike the probe it
+ * carries `allowCredentials`: the list goes to the extension, never to the
+ * page, which learns nothing until the user picks a passkey. */
+export function listPayload(ask: PkAsk): Record<string, unknown> {
+  const p = ask.payload;
+  return { rpId: p.rpId, allowCredentials: p.allowCredentials, userVerification: p.userVerification };
+}
+
+/** Parses a `passkey_list` answer's items; anything malformed is dropped. */
+export function listItems(payload: unknown): PkListItem[] {
+  const raw = (payload as { passkeys?: unknown } | null)?.passkeys;
+  if (!Array.isArray(raw)) return [];
+  const str = (v: unknown): string | null => (typeof v === 'string' && v ? v : null);
+  const out: PkListItem[] = [];
+  for (const r of raw.slice(0, 50)) {
+    const o = r as Record<string, unknown> | null;
+    const id = str(o?.id);
+    if (!id) continue;
+    out.push({ id, userName: str(o?.userName), userDisplayName: str(o?.userDisplayName), title: str(o?.title) ?? '' });
+  }
+  return out;
 }
 
 /** The probe a request needs before anything is shown: whether a vault can

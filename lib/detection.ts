@@ -21,7 +21,9 @@ export function classifyField(el: HTMLInputElement): FieldRole {
   if (ac.includes('current-password')) return 'current-password';
   if (ac.includes('new-password')) return 'new-password';
   if (ac.includes('one-time-code')) return 'one-time-code';
-  if (ac.includes('username')) return 'username';
+  // `webauthn` marks the field where a site offers passkeys (conditional
+  // UI): the account field of a sign-in, even when nothing else says so.
+  if (ac.includes('username') || ac.includes('webauthn')) return 'username';
   if (type === 'password') {
     return /(new|confirm|retype|repeat|reg|sign[\s_-]?up|create)/.test(hintOf(el)) ? 'new-password' : 'current-password';
   }
