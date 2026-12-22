@@ -8,6 +8,8 @@ export interface OverlayMatch {
   title?: string;
   username?: string | null;
   hasTotp?: boolean;
+  /** A passkey (conditional UI), not a saved password: picking it signs in. */
+  passkey?: boolean;
 }
 
 import { monogram } from './monogram';
@@ -290,7 +292,12 @@ export function renderMatches(container: HTMLElement | ShadowRoot, matches: Over
     user.textContent = m.username ?? '';
     text.append(title, user);
     row.append(mono, text);
-    if (m.hasTotp) {
+    if (m.passkey) {
+      const dot = doc.createElement('span');
+      dot.className = 'kokos-totp';
+      dot.textContent = 'Passkey';
+      row.append(dot);
+    } else if (m.hasTotp) {
       const dot = doc.createElement('span');
       dot.className = 'kokos-totp';
       dot.textContent = 'TOTP';

@@ -14,6 +14,7 @@ import { t } from '../lib/strings';
 import { PROBE_KEY, type FrameProbe } from '../lib/frame-target';
 import { createFillMemory, type FillMemory } from '../lib/fill-memory';
 import { loadIconPrefs, iconAllowed, isIconPrefsChange, type IconPrefs } from '../lib/icon-prefs';
+import { PK_CONDITIONAL_KEY, type PkConditional, type PkListItem } from '../lib/passkey-wire';
 
 export default defineContentScript({
   registration: 'runtime',
@@ -65,29 +66,73 @@ function requestUnlock(): Promise<NmhResponse> {
 function runContentScript(filled: FillMemory) {
   const overlay = createOverlay(document);
   let gen = 0;
+  // The generation whose sticky approval toast is up (0: none of a passkey
+  // pick's), so a pick that ends late does not clear a newer fill's toast.
+  let toastBy = 0;
   const url = () => location.href;
+
+  // The page's conditional passkey request, when it has one (top frame,
+  // passkeys turned on): its passkeys join the list.
+  const conditional = (): PkConditional | null => {
+    const api = (globalThis as Record<string, unknown>)[PK_CONDITIONAL_KEY] as PkConditional | undefined;
+    return api && api.pending() ? api : null;
+  };
+
+  async function lookUp(): Promise<{ logins: NmhResponse; passkeys: PkListItem[] | 'locked'; request: string | null }> {
+    const pk = conditional();
+    const [logins, listed] = await Promise.all([
+      request('get_logins', { url: url() }),
+      pk ? pk.list() : Promise.resolve({ ok: true as const, items: [], request: null }),
+    ]);
+    const passkeys = listed.ok ? listed.items : listed.code === 'locked' ? 'locked' : [];
+    return { logins, passkeys, request: listed.ok ? listed.request : null };
+  }
 
   async function offer(field: HTMLInputElement, form: LoginForm) {
     gen += 1; // any fresh offer supersedes an in-flight fill
     const snapshot = gen;
-    let resp = await request('get_logins', { url: url() });
+    let found = await lookUp();
     // Locked: this click on the key icon is the user action that may raise the
     // app's unlock dialog. After an unlock, look up once more and show the list
     // unless a newer offer or fill took over meanwhile.
-    if (!resp.ok && resp.error?.code === 'locked') {
+    if ((!found.logins.ok && found.logins.error?.code === 'locked') || found.passkeys === 'locked') {
       // A newer offer or fill, or a field gone, makes this click stale: do not
       // raise the app's dialog for it.
       if (snapshot !== gen || !field.isConnected) return;
       const unlocked = await requestUnlock();
       if (!unlocked.ok || snapshot !== gen || !field.isConnected) return;
-      resp = await request('get_logins', { url: url() });
+      found = await lookUp();
       if (snapshot !== gen || !field.isConnected) return;
     }
-    if (!resp.ok || !resp.payload) return; // fail closed (locked/app_not_running/etc.)
-    const items = (resp.payload as GetLoginsResult).items ?? [];
-    if (items.length === 0) return; // no match: silent, no overlay
-    const matches: OverlayMatch[] = items.map((i) => ({ id: i.id, title: i.title, username: i.username, hasTotp: i.hasTotp }));
-    overlay.showMatches(field, matches, (m) => onPick(m, form));
+    const { logins, passkeys, request: pkRequest } = found;
+    // Fail closed on any lookup error (locked/app_not_running/etc.).
+    const items = logins.ok && logins.payload ? (logins.payload as GetLoginsResult).items ?? [] : [];
+    const matches: OverlayMatch[] = [
+      ...(passkeys === 'locked' ? [] : passkeys.map(passkeyMatch)),
+      ...items.map((i) => ({ id: i.id, title: i.title, username: i.username, hasTotp: i.hasTotp })),
+    ];
+    if (matches.length === 0) return; // no match: silent, no overlay
+    overlay.showMatches(field, matches, (m) => (m.passkey ? void pickPasskey(m, pkRequest, field) : void onPick(m, form)));
+  }
+
+  async function pickPasskey(match: OverlayMatch, request: string | null, anchor: HTMLElement) {
+    gen += 1;
+    const snapshot = gen;
+    overlay.hide();
+    const pk = conditional();
+    if (!pk) return;
+    // The app may show its prompt (no grant for the site), which a full-screen
+    // browser hides: the same sticky toast as a fill.
+    overlay.showToast(anchor, t('awaitingApproval'), 0);
+    toastBy = snapshot;
+    const outcome = await pk.pick(match.id, request);
+    // Settled by whoever showed the toast last: a newer fill keeps its own,
+    // anything else (a newer offer included) still clears this one.
+    if (toastBy !== snapshot) return;
+    toastBy = 0;
+    if (snapshot === gen && outcome === 'denied') overlay.showToast(anchor, t('requestDenied'));
+    else if (snapshot === gen && outcome === 'error') overlay.showToast(anchor, t('pkSignInFailed'));
+    else overlay.hideToast();
   }
 
   async function fillEntry(match: OverlayMatch, form: LoginForm): Promise<FillOutcome> {
@@ -115,6 +160,7 @@ function runContentScript(filled: FillMemory) {
           // the user sees nothing at all while the modal waits.
           onAwaitingApproval: () => {
             awaited = true;
+            toastBy = snapshot;
             if (anchor) overlay.showToast(anchor, t('awaitingApproval'), 0);
           },
           // Generator fills deliberately skip this: a generated password is new
@@ -169,6 +215,11 @@ function runContentScript(filled: FillMemory) {
   }
 
   reloadPrefs(); // first scan runs once the preferences are read
+  // A conditional passkey request that starts changes nothing in the DOM: a
+  // username-only field may only now be worth an icon. A row picked from a
+  // list drawn for an older request answers 'gone' and is dropped.
+  const pkApi = (globalThis as Record<string, unknown>)[PK_CONDITIONAL_KEY] as PkConditional | undefined;
+  pkApi?.onChange(() => scan());
   // Applied without a reload: the options page or the popup changed a setting.
   chrome.storage.onChanged.addListener((changes, area) => {
     if (isIconPrefsChange(changes, area)) reloadPrefs();
@@ -237,6 +288,14 @@ function runContentScript(filled: FillMemory) {
     doc: document,
     addListener: (cb) => chrome.runtime.onMessage.addListener(cb as any),
   });
+}
+
+/** A passkey as a row of the field's list: the account first, then the login
+ * it is saved with. */
+export function passkeyMatch(p: PkListItem): OverlayMatch {
+  const account = p.userDisplayName || p.userName || p.title;
+  const detail = p.userDisplayName && p.userName ? `${p.userName} · ${p.title}` : p.title;
+  return { id: p.id, title: account, username: detail === account ? null : detail, passkey: true };
 }
 
 // One pass over the page for the in-field icons. With the icons turned off

@@ -14,6 +14,8 @@ describe('classifyField', () => {
     expect(classifyField(input({ autocomplete: 'new-password', type: 'password' }))).toBe('new-password');
     expect(classifyField(input({ autocomplete: 'one-time-code' }))).toBe('one-time-code');
     expect(classifyField(input({ autocomplete: 'username' }))).toBe('username');
+    expect(classifyField(input({ autocomplete: 'username webauthn' }))).toBe('username');
+    expect(classifyField(input({ autocomplete: 'webauthn' }))).toBe('username');
   });
   it('sub-classifies a bare password by name/id hints', () => {
     expect(classifyField(input({ type: 'password', name: 'password' }))).toBe('current-password');

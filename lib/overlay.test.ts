@@ -208,6 +208,12 @@ describe('renderMatches', () => {
     (rows[0] as HTMLElement).click();
     expect(onPick).toHaveBeenCalledWith(matches[0]);
   });
+  it('marks a passkey row instead of a TOTP one', () => {
+    const box = document.createElement('div');
+    renderMatches(box, [{ id: 'p', title: 'Quokka', username: 'Example', hasTotp: true, passkey: true }], () => {});
+    expect(box.querySelector('.kokos-totp')?.textContent).toBe('Passkey');
+    expect(box.textContent).not.toContain('TOTP');
+  });
   it('clears previous rows on re-render', () => {
     const box = document.createElement('div');
     renderMatches(box, matches, () => {});
